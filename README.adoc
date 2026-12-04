@@ -26,6 +26,7 @@ The scripts assume inputs use the same conventions as https://www.zwoastro.com/p
 |`+astro-hoo+` |bash |Combine dual-band Ha and OIII stacks into HOO, aligned to the broadband stack
 |`+astro-linear+` |bash |Headless linear processing of a stack with Siril
 |`+astro-export+` |bash |Save finished images as JPEG with Siril, optionally enlarged
+|`+astro-measure+` |python |Measure star FWHM, the crop a stack needs, and whether lights were moonlit
 |===
 
 Run any script with `+--help+` for its options, or see the <<_command_reference,command reference>>.
@@ -39,6 +40,10 @@ Run any script with `+--help+` for its options, or see the <<_command_reference,
 ** set `+SIRIL_CLI+` to override, e.g. `+SIRIL_CLI="siril-cli"+`
 * https://starnetastro.com[StarNet] for star removal in `+astro-linear+`
 ** installed and set in Siril's preferences
+* https://graxpert.com[GraXpert] 3.1 or newer, only for the `+--graxpert-*+` options of `+astro-linear+`
+** set as the GraXpert executable in Siril's Preferences -> Miscellaneous, with the models for
+the options you use downloaded (background extraction, denoise, deconvolution)
+** Siril's `+GraXpert-AI.py+` script installed (Scripts -> Get Scripts)
 * PlanetarySystemStacker for `+planet-stack+` 
 ** importable from Python and with its `+PlanetarySystemStacker+` command on `+PATH+`
 
@@ -72,8 +77,9 @@ Or install `+python3-numpy+` and `+python3-astropy+` from your distribution's pa
 
 == Workflows
 
-The scripts cover three kinds of session. Each workflow below lists the steps in the order
-they're run; steps marked _by hand_ are done in Siril's GUI or an image editor. The paths are
+The scripts cover four kinds of session. Each workflow below lists the steps in the order
+they're run; steps marked _by hand_ are done in Siril's GUI or an image editor. What the
+deep-sky steps do in depth, and their options, is in <<_deep_sky_processing_notes>>. The paths are
 examples: raw data in `+~/Astro/<target>+`, results in `+~/Astro/<target>-processed+`.
 
 Raw deep-sky data (including planet-with-moons sets) is laid out as target, then filter, then
@@ -207,18 +213,10 @@ astro-preprocess ~/Astro/M33
 ----
 
 Calibrates, registers and stacks all nights of each filter folder ->
-`+~/Astro/M33-processed/broadband/result_<seconds>s.fit+`. Frames are weighted by background
-noise, so nights with a brighter sky count for less. To stack one filter folder only, give it
-instead: `+astro-preprocess ~/Astro/M33/broadband+`.
+`+~/Astro/M33-processed/broadband/result_<seconds>s.fit+`. To stack one filter folder only,
+give it instead: `+astro-preprocess ~/Astro/M33/broadband+`.
 
-When some of the nights were moonlit, add `+--seqsubsky+` to remove the gradient from each frame
-before registration. The Moon moves and a meridian flip turns the frame, so the gradient points a
-different way from frame to frame, and a single fit on the stack can't take it out cleanly.
-
-[source,sh]
-----
-astro-preprocess --seqsubsky ~/Astro/M33
-----
+See also: <<moonlit-nights>>, <<unguided-data>>.
 
 ==== 2. Linear processing
 
@@ -227,12 +225,12 @@ astro-preprocess --seqsubsky ~/Astro/M33
 astro-linear ~/Astro/M33-processed/broadband
 ----
 
-Crops, removes the gradient, plate solves, color-calibrates (SPCC) and separates the stars
-with StarNet. The color calibration follows the filter folder: SPCC with no filter for
-`+none+`, with the Optolong L-Pro for `+broadband+`, and none for `+narrowband+`;
-`+--filter+` overrides it. Outputs are named after the target and the folder
-(`+M33_broadband_*+`): `+<name>_starless.fit+` and `+<name>_starmask.fit+`, plus JPEG
+Crops, removes the gradient, plate solves, color-calibrates and separates the stars with
+StarNet -> `+M33_broadband_starless.fit+` and `+M33_broadband_starmask.fit+`, plus JPEG
 previews to check each step.
+
+See also: <<crop>>, <<color-calibration>>, <<gradient-removal>>,
+<<noise-reduction-and-deconvolution>>.
 
 ==== 3. Stretch and finish (by hand)
 
@@ -248,12 +246,13 @@ astro-export ~/Astro/M33-processed/broadband/M33_broadband_final.fit
 
 Writes a JPEG of the finished image next to it.
 
-=== Dual-band with broadband stars (HOO)
+=== Deep-sky using dual-band with broadband stars (HOO)
 
 A dual-band filter (Ha + OIII, e.g. Optolong L-eXtreme) on the color camera, plus a
 broadband set (e.g. L-Pro) of the same target for natural star colors:
 `+~/Astro/IC1805/dualband/<night>/+` and `+~/Astro/IC1805/broadband/<night>/+`. A `+none+`
-folder can supply the stars instead of `+broadband+`.
+folder can supply the stars instead of `+broadband+`. Raw layout and calibration are as for
+<<_deep_sky,deep-sky>>.
 
 ==== 1. Stack
 
@@ -267,15 +266,7 @@ without debayering, each frame is split into Ha (the red pixels, upsampled to fu
 OIII (the green and blue pixels), and the two are stacked separately ->
 `+~/Astro/IC1805-processed/dualband/result_Ha_<seconds>s.fit+` and `+result_OIII_<seconds>s.fit+`.
 
-Without guiding, add `+--relaxed+` to the dualband run so trailed subs still count toward the
-nebula: each band then also gets a full stack from every frame that could be aligned
-(`+fullstack_Ha_<seconds>s.fit+`, `+fullstack_OIII_<seconds>s.fit+`), next to the round-star
-stacks.
-
-[source,sh]
-----
-astro-preprocess --relaxed ~/Astro/IC1805/dualband
-----
+See also: <<moonlit-nights>>, <<unguided-data>>.
 
 ==== 2. Combine into HOO
 
@@ -286,18 +277,31 @@ astro-hoo ~/Astro/IC1805
 
 Registers Ha and OIII onto the broadband stack's frame, matches OIII's level to Ha and composes
 R = Ha, G = B = OIII -> `+~/Astro/IC1805-processed/HOO/result_<seconds>s.fit+`.
-With full stacks from `+--relaxed+`, it composes them the same way into
-`+HOO/fullstack_<seconds>s.fit+`, and `+astro-linear+` takes the starless image from that one.
 
 ==== 3. Linear processing
 
 [source,sh]
 ----
-astro-linear ~/Astro/IC1805-processed/broadband
-astro-linear ~/Astro/IC1805-processed/HOO
+astro-linear --graxpert-stars ~/Astro/IC1805-processed/broadband
+astro-linear --graxpert-bg --graxpert-deconv --graxpert-denoise ~/Astro/IC1805-processed/HOO
 ----
 
-Same crop for both (the default), so they stay aligned. The HOO image skips color calibration.
+The same steps as for deep-sky, on both images. Both use the target's crop, so they stay
+aligned; the HOO image skips color calibration.
+
+The two images play different parts in the final picture, so they get different options
+(all optional, and GraXpert's; leave them out for Siril's defaults):
+
+* The broadband image supplies only the stars (its star mask). Stellar deconvolution
+(`+--graxpert-stars+`) tightens them; the rest isn't needed, because its background and
+nebula are thrown away. The default subsky gradient removal is enough for color calibration.
+* The HOO image supplies the nebula (its starless image). It gets the gradient removal
+(`+--graxpert-bg+`; check its preview against a subsky run, as the model may not be trained on
+narrowband data), object deconvolution (`+--graxpert-deconv+`) and noise reduction
+(`+--graxpert-denoise+`; faint OIII and upsampled Ha make it the noisier image). Stellar
+deconvolution is wasted on it: its stars are removed.
+
+See also: <<crop>>, <<gradient-removal>>, <<noise-reduction-and-deconvolution>>.
 
 ==== 4. Stretch and finish (by hand)
 
@@ -309,6 +313,125 @@ In Siril, stretch `+IC1805_HOO_starless.fit+`, then add the stars from
 [source,sh]
 ----
 astro-export ~/Astro/IC1805-processed/HOO/IC1805_HOO_final.fit
+----
+
+== Deep-sky processing notes
+
+What the deep-sky and HOO workflows do in more depth, and the options worth tuning. Every
+option is listed in the <<_command_reference,command reference>>.
+
+[[moonlit-nights]]
+=== Moonlit nights
+
+Frames are weighted by background noise when stacked, so subs shot under a brighter sky
+(moonlight, haze, low altitude) add their signal without diluting the cleaner ones.
+
+When some of the nights were moonlit, `+astro-preprocess+` also removes the gradient from
+each frame before registration (`+--seqsubsky+`). The Moon moves and a meridian flip turns
+the frame, so the gradient points a different way from frame to frame, and a single fit on
+the stack can't take it out cleanly. Whether a night was moonlit is worked out from the lights
+themselves: `+astro-measure moon+` computes the Moon's altitude and phase for every frame from
+its time and the site in its header, and the run prints what it found. `+--seqsubsky+` and
+`+--no-seqsubsky+` override it, e.g. for a meridian flip on a dark night.
+
+[source,sh]
+----
+astro-measure moon ~/Astro/M33/broadband/*/    # just the check
+astro-preprocess --no-seqsubsky ~/Astro/M33    # never remove it frame by frame
+----
+
+[[unguided-data]]
+=== Unguided data
+
+By default, frames more than 3 sigma worse than average in roundness or FWHM (trailed or
+soft) are left out of the stack. Without guiding, add `+--relaxed+` so trailed subs still
+count toward the nebula: each stack then also gets a full stack from every frame that could
+be aligned (`+fullstack_<seconds>s.fit+`; for the dualband folder `+fullstack_Ha_<seconds>s.fit+`
+and `+fullstack_OIII_<seconds>s.fit+`), next to the round-star stack.
+
+[source,sh]
+----
+astro-preprocess --relaxed ~/Astro/IC1805/dualband
+----
+
+`+astro-hoo+` composes the full Ha and OIII stacks into `+HOO/fullstack_<seconds>s.fit+` the
+same way, and `+astro-linear+` takes the starless image from the full stack (the most nebula
+signal) and the stars from the round-star stack.
+
+[[crop]]
+=== Crop
+
+`+astro-linear+` measures the crop from the stack the first time a target is processed:
+`+astro-measure crop+` finds how far out from the center the stars keep their shape (field
+curvature) and how wide the noisier stacking edges are, and the larger crop wins. It's saved
+in `+~/Astro/<target>-processed/astro-linear-crop+` and used for every later image of the
+target, so the broadband and HOO images (and strict and full stacks) stay aligned for Star
+Recomposition. Targets processed before the crop was saved keep the crop they were cut with.
+`+-c PCT+` sets the crop instead, and saves the new value; give it to every image of the
+target.
+
+[source,sh]
+----
+astro-measure crop -v ~/Astro/M33-processed/broadband/result_<seconds>s.fit   # just the measurement
+astro-linear -c 10 ~/Astro/IC1805-processed/broadband
+astro-linear -c 10 ~/Astro/IC1805-processed/HOO
+----
+
+[[color-calibration]]
+=== Color calibration
+
+The color calibration follows the filter folder: SPCC with no filter for `+none+`, with the
+Optolong L-Pro for `+broadband+`, and none for `+narrowband+` and the HOO image (SPCC has no
+narrowband filters). `+--filter+` overrides the filter, `+--pcc+` uses photometric color
+calibration instead, and `+--no-color+` skips it. If SPCC fails, PCC is tried.
+
+[[gradient-removal]]
+=== Gradient removal
+
+By default the gradient is fitted with a first-degree polynomial (`+subsky+`), which can't eat
+into a large galaxy or nebula. `+-d 2+` fits a curved gradient, and `+--rbf+` a flexible one
+that can also subtract faint halos.
+
+`+--graxpert-bg+` uses GraXpert's AI model instead: no samples to place, and it leaves a large
+galaxy or nebula alone. It takes an optional 0-1 smoothing (default 0.5). Compare its
+`+_bg_preview.jpg+` with a subsky run's to pick one; `+--from bg+` redoes the gradient without
+redoing the crop.
+
+[source,sh]
+----
+astro-linear --graxpert-bg ~/Astro/M33-processed/broadband
+astro-linear --from bg --graxpert-bg 0.2 ~/Astro/M33-processed/broadband
+----
+
+[[noise-reduction-and-deconvolution]]
+=== Noise reduction and deconvolution
+
+These run on the linear image after color calibration, deconvolution first: noise reduction
+first would smooth away the detail deconvolution restores.
+
+* `+--graxpert-deconv+` sharpens the nebula or galaxy and `+--graxpert-stars+` tightens the
+stars (GraXpert 3.1 or newer). The stars' FWHM is measured on the image
+(`+astro-measure fwhm+`); `+--graxpert-psf N+` sets it in pixels instead.
+* `+--graxpert-denoise+` is GraXpert's AI noise reduction; `+--denoise+` is Siril's.
+
+The FWHM is measured on each image separately, which is right for different images: the HOO
+image's stars are wider than the broadband image's, because its Ha is upsampled. A full stack
+from `+--relaxed+` (see <<unguided-data>>) is the exception: its trailed stars make the
+measured FWHM too large, so give the round-star stack's value instead:
+
+[source,sh]
+----
+astro-measure fwhm ~/Astro/IC1805-processed/HOO/IC1805_HOO_bg.fit      # round-star stack
+astro-linear --from color --graxpert-deconv --graxpert-psf 7.2 ~/Astro/IC1805-processed/HOO
+----
+
+Each takes an optional 0-1 strength (default 0.5; `+--denoise+` 0.6). To try strengths
+without redoing the crop and gradient, start from the color step:
+
+[source,sh]
+----
+astro-linear --from color --graxpert-deconv --graxpert-stars 0.3 --graxpert-denoise \
+    ~/Astro/M33-processed/broadband
 ----
 
 == Command reference
@@ -539,7 +662,11 @@ the cleaner ones. For sessions where the gradient changes during the night (a
 Moon moving across the sky, or a meridian flip turning the frame relative to
 it), --seqsubsky removes a first-degree gradient from every calibrated frame
 before registration, so the stack starts flatter than one big gradient fit
-afterwards could make it.
+afterwards could make it. By default this is decided from the data: astro-measure
+(next to this script) works out the Moon's altitude and phase for every light
+from its DATE-OBS and the site in its header, and when any session was moonlit
+the whole run gets --seqsubsky. --seqsubsky or --no-seqsubsky overrides it, e.g.
+for a meridian-flip gradient on a dark night.
 
 SESSION limits the run to the named session folders (e.g. 2026-11-13).
 
@@ -589,7 +716,9 @@ Options:
                        combines them); not with --planet
       --seqsubsky      remove a first-degree gradient from each calibrated frame
                        before registration (moonlit nights, or a gradient that
-                       turns with a meridian flip); not with --planet
+                       turns with a meridian flip); not with --planet. Default:
+                       on when astro-measure finds a moonlit session
+      --no-seqsubsky   never remove the gradient frame by frame
       --temp-tol N     warn when dark and light temperatures differ by more than
                        N degrees C (default 2)
       --clean          after a successful stack, delete process/, stack/ and
@@ -698,11 +827,15 @@ stacks go through astro-hoo first.
 
 Then it runs the linear steps:
 
-  1. crop      cut a fixed percentage off the edges (field curvature, stacking edges)
-  2. bg        remove the gradient (subsky)                    -> <name>_bg.fit
+  1. crop      cut the edges off (field curvature, stacking edges): measured by
+               astro-measure the first time, then shared by all of the target's
+               images so they stay aligned
+  2. bg        remove the gradient (subsky, or GraXpert's AI
+               model with --graxpert-bg)                       -> <name>_bg.fit
   3. solve     plate solve from the FITS header coordinates   (WCS added to _bg)
   4. color     SPCC (falls back to PCC if SPCC fails), optional green-noise
-               removal and noise reduction                     -> <name>_linear.fit
+               removal, GraXpert deconvolution and noise
+               reduction (Siril's or GraXpert's)               -> <name>_linear.fit
   5. stars     StarNet: starless image plus a stars-only image for Star
                Recomposition                                   -> <name>_starless.fit
                                                                   <name>_starmask.fit
@@ -729,16 +862,32 @@ Siril is run headless via siril-cli; the org.siril.Siril flatpak is used if
 siril-cli is not on PATH. Set SIRIL_CLI to override, e.g. SIRIL_CLI="siril-cli".
 StarNet must be installed and its location set in Siril's preferences.
 
+The GraXpert options run GraXpert's AI models through Siril's GraXpert-AI.py
+script (pyscript), so GraXpert itself must be installed, set as the GraXpert
+executable in Siril's Preferences -> Miscellaneous, with the models for the
+options used downloaded (deconvolution needs GraXpert 3.1 or newer), and the script installed from Scripts -> Get Scripts.
+Set GRAXPERT_SCRIPT if the script's file name differs (default GraXpert-AI.py),
+and GRAXPERT_ARGS for extra denoise and deconvolution arguments, e.g.
+GRAXPERT_ARGS="-nogpu" (background extraction always runs on the CPU).
+
 Options:
   -c, --crop PCT        percent of width and height to remove, split evenly between
-                        the two edges (default 20 = 10% per edge; native ED127 field).
-                        Use about 4 with the reducer, 0 to skip.
+                        the two edges (20 = 10% per edge), 0 to skip. Default: the
+                        target's saved crop (<target>-processed/astro-linear-crop),
+                        or, for its first image, measured from the stack's star
+                        shapes and edge noise by astro-measure crop. A crop given
+                        here is saved as the target's crop, so its other images
+                        (broadband and HOO, strict and full stacks) match it.
   -d, --degree N        polynomial degree for gradient removal (default 1). Low
                         degrees can't eat into a large galaxy or nebula; use 2 for
                         a curved gradient.
       --rbf             use RBF gradient removal instead of a polynomial (flexible,
                         but can subtract faint halos; check the preview)
       --samples N       background samples per row (default 20)
+      --graxpert-bg [S] remove the gradient with GraXpert's AI model instead of
+                        subsky; S 0-1 is its smoothing (default 0.5, the GraXpert
+                        script's own, when given without a value). Needs no samples and leaves large
+                        nebulae alone better than RBF; check the preview
       --sensor NAME     SPCC OSC sensor (default "Sony IMX571")
       --filter NAME     SPCC OSC filter (default from the folder, see above: "none"
                         or "Optolong L-Pro"); "none" for no filter
@@ -748,6 +897,18 @@ Options:
       --rmgreen         remove green noise after color calibration
       --denoise [MOD]   noise reduction on the linear image; MOD 0-1 is the strength
                         blended in (default 0.6 when given without a value)
+      --graxpert-denoise [S]
+                        noise reduction with GraXpert's AI model instead, after
+                        color calibration; S 0-1 is the strength (default 0.5)
+      --graxpert-deconv [S]
+                        GraXpert's object deconvolution after color calibration,
+                        before any noise reduction: sharpens the nebula or galaxy;
+                        S 0-1 is the strength (default 0.5)
+      --graxpert-stars [S]
+                        GraXpert's stellar deconvolution, run after the object
+                        one: tightens the stars; S 0-1 (default 0.5)
+      --graxpert-psf N  the stars' FWHM in pixels (0-10) for both deconvolutions
+                        (default: measured on the image by astro-measure fwhm)
       --dehalo          subtract the glow around an overexposed planet from the linear
                         image (planet-dehalo, next to this script) -> <name>_dehalo.fit
                         and <name>_dehalo_preview.jpg; for moon shots
@@ -764,6 +925,10 @@ Examples:
   astro-linear ~/Astro/IC1805-processed/broadband
   astro-linear ~/Astro/IC1805-processed/HOO
   astro-linear --from color --pcc ~/Astro/M33-processed/broadband
+  astro-linear --graxpert-bg --graxpert-denoise ~/Astro/M33-processed/broadband
+  astro-linear --from color --graxpert-deconv --graxpert-stars 0.3 --graxpert-denoise \
+      ~/Astro/M33-processed/broadband
+  astro-linear --from bg --graxpert-bg 0.2 ~/Astro/IC1805-processed/HOO
   astro-linear -c 0 --no-color --no-starnet --dehalo ~/Astro/Saturn-moons-processed/none/result_2026-11-09-1.0s_120s.fit
 ----
 
@@ -796,4 +961,60 @@ Examples:
   astro-export -s 2 ~/Astro/Saturn-processed/2026-11-09/*_finished.fits
   astro-export ~/Astro/M33-processed/broadband/M33_broadband_final.fit
   astro-export -s 1.5 -q 90 image_finished.fits
+----
+
+=== astro-measure
+
+[source,text]
+----
+astro-measure: measure deep-sky data so the other scripts don't have to guess.
+
+  astro-measure fwhm [options] FILE
+  astro-measure crop [options] FILE
+  astro-measure moon [options] FILE|DIR [FILE|DIR ...]
+
+fwhm   Median FWHM of the stars in a linear image, in pixels. Stars are found
+       above 5 sigma of the local background; saturated, crowded and edge stars
+       are left out. Each star's FWHM comes from a Gaussian fit to its radial
+       profile, the same measure Siril reports, and the median is taken.
+       Prints the FWHM; astro-linear uses it for GraXpert deconvolution.
+
+crop   How much to crop off a stack, as the percent of width and height that
+       astro-linear --crop takes. Two things are measured: field curvature (the
+       stars' FWHM and elongation against distance from the centre: the crop keeps
+       the largest centred rectangle whose corners stay within --fwhm-limit of the
+       centre's FWHM and --elong-limit of its elongation; relative to the centre,
+       so trailing across the whole field isn't taken for curvature) and the
+       stacking edges (the bands
+       along each edge where the noise is more than --noise-limit times the
+       centre's, because fewer frames cover them). The larger of the two wins.
+       Prints the percent.
+
+moon   Whether light frames were shot with the Moon up. The Moon's altitude and
+       illumination are computed for every frame from DATE-OBS, EXPTIME and the
+       site (SITELAT, SITELONG, as the ASIAIR writes them). A frame counts as
+       moonlit when the Moon is more than 5 degrees up and more than 15% lit; a
+       session counts as moonlit when at least 20% of its frames are. Takes FITS
+       files, Light folders or session folders (with a Light folder). Prints one
+       line per session, then "moonlit" or "dark" for the whole set.
+
+Every report line goes to stderr; stdout gets only the result (a number, or
+moonlit/dark), so the scripts can capture it. Exit status 2 when there's too little
+to measure (too few stars, no usable headers).
+
+Options:
+  -v, --verbose        more detail (fwhm/crop: per-zone table; moon: per-frame)
+  -q, --quiet          no report, just the result
+      --channel C      fwhm/crop: r, g, b or mean of a color image (default g)
+      --fwhm-limit F   crop: corner FWHM allowed, relative to the centre (default 1.25)
+      --elong-limit E  crop: corner elongation allowed, relative to the centre
+                       (default 1.2)
+      --noise-limit N  crop: edge noise allowed, relative to the centre (default 1.3)
+      --max-crop P     crop: never more than this percent (default 40)
+  -h, --help           show this help
+
+Examples:
+  astro-measure fwhm ~/Astro/M33-processed/broadband/M33_broadband_bg.fit
+  astro-measure crop -v ~/Astro/IC1805-processed/broadband/result_12360s.fit
+  astro-measure moon ~/Astro/M33/broadband/*/
 ----

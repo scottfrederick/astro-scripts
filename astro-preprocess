@@ -41,7 +41,11 @@
 # Moon moving across the sky, or a meridian flip turning the frame relative to
 # it), --seqsubsky removes a first-degree gradient from every calibrated frame
 # before registration, so the stack starts flatter than one big gradient fit
-# afterwards could make it.
+# afterwards could make it. By default this is decided from the data: astro-measure
+# (next to this script) works out the Moon's altitude and phase for every light
+# from its DATE-OBS and the site in its header, and when any session was moonlit
+# the whole run gets --seqsubsky. --seqsubsky or --no-seqsubsky overrides it, e.g.
+# for a meridian-flip gradient on a dark night.
 #
 # SESSION limits the run to the named session folders (e.g. 2026-11-13).
 #
@@ -91,7 +95,9 @@
 #                        combines them); not with --planet
 #       --seqsubsky      remove a first-degree gradient from each calibrated frame
 #                        before registration (moonlit nights, or a gradient that
-#                        turns with a meridian flip); not with --planet
+#                        turns with a meridian flip); not with --planet. Default:
+#                        on when astro-measure finds a moonlit session
+#       --no-seqsubsky   never remove the gradient frame by frame
 #       --temp-tol N     warn when dark and light temperatures differ by more than
 #                        N degrees C (default 2)
 #       --clean          after a successful stack, delete process/, stack/ and
@@ -122,7 +128,7 @@ dry_run=0
 force=0
 filter=1
 weight=1
-seqsubsky=0
+seqsubsky=auto   # auto: on when a session was moonlit (astro-measure moon)
 relaxed=0
 lights_only=0
 separate=0
@@ -157,6 +163,7 @@ while [[ $# -gt 0 ]]; do
     --no-filter)       filter=0; shift ;;
     --no-weight)       weight=0; shift ;;
     --seqsubsky)       seqsubsky=1; shift ;;
+    --no-seqsubsky)    seqsubsky=0; shift ;;
     --relaxed)         relaxed=1; shift ;;
     --lights-only)     lights_only=1; shift ;;
     --separate)        separate=1; shift ;;
@@ -170,7 +177,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ $planet -eq 0 || $seqsubsky -eq 0 ]] || die "--seqsubsky can't be used with --planet (planet frames aren't star-registered)"
+[[ $planet -eq 0 || $seqsubsky != 1 ]] || die "--seqsubsky can't be used with --planet (planet frames aren't star-registered)"
 [[ $planet -eq 0 || $relaxed -eq 0 ]] || die "--relaxed can't be used with --planet (planet frames aren't star-registered)"
 
 # A first argument that is a session folder name (or a session path) rather than a
@@ -314,12 +321,37 @@ for d in "$target"/*/; do
 done
 [[ ${#sessions[@]} -gt 0 ]] || die "no session folders with a Light folder found under $target"
 
+# --seqsubsky by default: on when any session was shot with the Moon up
+seqsubsky_why=""
+if [[ $seqsubsky == auto ]]; then
+  seqsubsky=0
+  if [[ $planet -eq 0 && $lights_only -eq 0 ]]; then
+    if [[ -n "${ASTRO_MEASURE:-}" ]]; then
+      read -r -a ameasure <<< "$ASTRO_MEASURE"
+    else
+      ameasure=("$(dirname "$(readlink -f "$0")")/astro-measure")
+    fi
+    echo "Moon:"
+    moon_log="$(mktemp)"
+    if moon="$("${ameasure[@]}" moon "${sessions[@]}" 2>"$moon_log")"; then
+      sed 's/^/  /' "$moon_log"
+      if [[ "$moon" == moonlit ]]; then
+        seqsubsky=1; seqsubsky_why=" (moonlit; --no-seqsubsky to skip)"
+      fi
+    else
+      sed 's/^/  /' "$moon_log" >&2
+      warn "astro-measure moon failed; no per-frame gradient removal (use --seqsubsky to force it)"
+    fi
+    rm -f "$moon_log"
+  fi
+fi
+
 echo "Target:       $target"
 echo "Calibration:  $calib"
 echo "Output:       $out"
 echo "Sessions:     ${#sessions[@]}"
 [[ $narrowband -eq 0 ]] || echo "Dualband:     Ha and OIII stacked separately"
-echo "Stacking:     $( [[ $weight -eq 1 ]] && echo "weighted by background noise" || echo "equal weights" )$( [[ $seqsubsky -eq 1 ]] && echo ", per-frame gradient removal" || true )$( [[ $relaxed -eq 1 ]] && echo ", relaxed registration + full stack" || true )"
+echo "Stacking:     $( [[ $weight -eq 1 ]] && echo "weighted by background noise" || echo "equal weights" )$( [[ $seqsubsky -eq 1 ]] && echo ", per-frame gradient removal$seqsubsky_why" || true )$( [[ $relaxed -eq 1 ]] && echo ", relaxed registration + full stack" || true )"
 echo
 
 # ---------------------------------------------------------------- plan each session

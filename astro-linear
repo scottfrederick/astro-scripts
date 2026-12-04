@@ -22,11 +22,15 @@
 #
 # Then it runs the linear steps:
 #
-#   1. crop      cut a fixed percentage off the edges (field curvature, stacking edges)
-#   2. bg        remove the gradient (subsky)                    -> <name>_bg.fit
+#   1. crop      cut the edges off (field curvature, stacking edges): measured by
+#                astro-measure the first time, then shared by all of the target's
+#                images so they stay aligned
+#   2. bg        remove the gradient (subsky, or GraXpert's AI
+#                model with --graxpert-bg)                       -> <name>_bg.fit
 #   3. solve     plate solve from the FITS header coordinates   (WCS added to _bg)
 #   4. color     SPCC (falls back to PCC if SPCC fails), optional green-noise
-#                removal and noise reduction                     -> <name>_linear.fit
+#                removal, GraXpert deconvolution and noise
+#                reduction (Siril's or GraXpert's)               -> <name>_linear.fit
 #   5. stars     StarNet: starless image plus a stars-only image for Star
 #                Recomposition                                   -> <name>_starless.fit
 #                                                                   <name>_starmask.fit
@@ -53,16 +57,32 @@
 # siril-cli is not on PATH. Set SIRIL_CLI to override, e.g. SIRIL_CLI="siril-cli".
 # StarNet must be installed and its location set in Siril's preferences.
 #
+# The GraXpert options run GraXpert's AI models through Siril's GraXpert-AI.py
+# script (pyscript), so GraXpert itself must be installed, set as the GraXpert
+# executable in Siril's Preferences -> Miscellaneous, with the models for the
+# options used downloaded (deconvolution needs GraXpert 3.1 or newer), and the script installed from Scripts -> Get Scripts.
+# Set GRAXPERT_SCRIPT if the script's file name differs (default GraXpert-AI.py),
+# and GRAXPERT_ARGS for extra denoise and deconvolution arguments, e.g.
+# GRAXPERT_ARGS="-nogpu" (background extraction always runs on the CPU).
+#
 # Options:
 #   -c, --crop PCT        percent of width and height to remove, split evenly between
-#                         the two edges (default 20 = 10% per edge; native ED127 field).
-#                         Use about 4 with the reducer, 0 to skip.
+#                         the two edges (20 = 10% per edge), 0 to skip. Default: the
+#                         target's saved crop (<target>-processed/astro-linear-crop),
+#                         or, for its first image, measured from the stack's star
+#                         shapes and edge noise by astro-measure crop. A crop given
+#                         here is saved as the target's crop, so its other images
+#                         (broadband and HOO, strict and full stacks) match it.
 #   -d, --degree N        polynomial degree for gradient removal (default 1). Low
 #                         degrees can't eat into a large galaxy or nebula; use 2 for
 #                         a curved gradient.
 #       --rbf             use RBF gradient removal instead of a polynomial (flexible,
 #                         but can subtract faint halos; check the preview)
 #       --samples N       background samples per row (default 20)
+#       --graxpert-bg [S] remove the gradient with GraXpert's AI model instead of
+#                         subsky; S 0-1 is its smoothing (default 0.5, the GraXpert
+#                         script's own, when given without a value). Needs no samples and leaves large
+#                         nebulae alone better than RBF; check the preview
 #       --sensor NAME     SPCC OSC sensor (default "Sony IMX571")
 #       --filter NAME     SPCC OSC filter (default from the folder, see above: "none"
 #                         or "Optolong L-Pro"); "none" for no filter
@@ -72,6 +92,18 @@
 #       --rmgreen         remove green noise after color calibration
 #       --denoise [MOD]   noise reduction on the linear image; MOD 0-1 is the strength
 #                         blended in (default 0.6 when given without a value)
+#       --graxpert-denoise [S]
+#                         noise reduction with GraXpert's AI model instead, after
+#                         color calibration; S 0-1 is the strength (default 0.5)
+#       --graxpert-deconv [S]
+#                         GraXpert's object deconvolution after color calibration,
+#                         before any noise reduction: sharpens the nebula or galaxy;
+#                         S 0-1 is the strength (default 0.5)
+#       --graxpert-stars [S]
+#                         GraXpert's stellar deconvolution, run after the object
+#                         one: tightens the stars; S 0-1 (default 0.5)
+#       --graxpert-psf N  the stars' FWHM in pixels (0-10) for both deconvolutions
+#                         (default: measured on the image by astro-measure fwhm)
 #       --dehalo          subtract the glow around an overexposed planet from the linear
 #                         image (planet-dehalo, next to this script) -> <name>_dehalo.fit
 #                         and <name>_dehalo_preview.jpg; for moon shots
@@ -88,12 +120,17 @@
 #   astro-linear ~/Astro/IC1805-processed/broadband
 #   astro-linear ~/Astro/IC1805-processed/HOO
 #   astro-linear --from color --pcc ~/Astro/M33-processed/broadband
+#   astro-linear --graxpert-bg --graxpert-denoise ~/Astro/M33-processed/broadband
+#   astro-linear --from color --graxpert-deconv --graxpert-stars 0.3 --graxpert-denoise \
+#       ~/Astro/M33-processed/broadband
+#   astro-linear --from bg --graxpert-bg 0.2 ~/Astro/IC1805-processed/HOO
 #   astro-linear -c 0 --no-color --no-starnet --dehalo ~/Astro/Saturn-moons-processed/none/result_2026-11-09-1.0s_120s.fit
 
 set -euo pipefail
 shopt -s nullglob
 
-crop=20
+crop=auto
+crop_set=0
 degree=1
 rbf=0
 samples=20
@@ -107,6 +144,11 @@ dehalo=0
 use_full=1
 rmgreen=0
 denoise=""
+gx_bg=""
+gx_denoise=""
+gx_deconv=""
+gx_stars=""
+gx_psf=""
 starnet=1
 from="crop"
 dry_run=0
@@ -117,7 +159,7 @@ die()   { echo "error: $*" >&2; exit 1; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -c|--crop)     crop="$2"; shift 2 ;;
+    -c|--crop)     crop="$2"; crop_set=1; shift 2 ;;
     -d|--degree)   degree="$2"; shift 2 ;;
     --rbf)         rbf=1; shift ;;
     --samples)     samples="$2"; shift 2 ;;
@@ -129,6 +171,14 @@ while [[ $# -gt 0 ]]; do
     --no-full)     use_full=0; shift ;;
     --rmgreen)     rmgreen=1; shift ;;
     --denoise)     if [[ "${2:-}" =~ ^[0-9.]+$ ]]; then denoise="$2"; shift 2; else denoise="0.6"; shift; fi ;;
+    --graxpert-bg) if [[ "${2:-}" =~ ^[0-9.]+$ ]]; then gx_bg="$2"; shift 2; else gx_bg="0.5"; shift; fi ;;
+    --graxpert-denoise)
+                   if [[ "${2:-}" =~ ^[0-9.]+$ ]]; then gx_denoise="$2"; shift 2; else gx_denoise="0.5"; shift; fi ;;
+    --graxpert-deconv)
+                   if [[ "${2:-}" =~ ^[0-9.]+$ ]]; then gx_deconv="$2"; shift 2; else gx_deconv="0.5"; shift; fi ;;
+    --graxpert-stars)
+                   if [[ "${2:-}" =~ ^[0-9.]+$ ]]; then gx_stars="$2"; shift 2; else gx_stars="0.5"; shift; fi ;;
+    --graxpert-psf) gx_psf="$2"; shift 2 ;;
     --no-starnet)  starnet=0; shift ;;
     --from)        from="$2"; shift 2 ;;
     -n|--dry-run)  dry_run=1; shift ;;
@@ -140,8 +190,28 @@ done
 
 input="${input:-.}"
 case "$from" in crop|bg|solve|color|stars) ;; *) die "--from must be crop, bg, solve, color or stars" ;; esac
-[[ "$crop" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v c="$crop" 'BEGIN { exit !(c >= 0 && c < 90) }' \
-  || die "--crop must be a percentage between 0 and 90"
+for v in "$gx_bg" "$gx_denoise" "$gx_deconv" "$gx_stars"; do
+  [[ -z "$v" ]] || awk -v v="$v" 'BEGIN { exit !(v >= 0 && v <= 1) }' \
+    || die "the --graxpert-* options take a value between 0 and 1 (--graxpert-psf: 0-10)"
+done
+if [[ -n "$gx_psf" ]]; then
+  [[ "$gx_psf" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v v="$gx_psf" 'BEGIN { exit !(v >= 0 && v <= 10) }' \
+    || die "--graxpert-psf takes an FWHM in pixels between 0 and 10"
+  [[ -n "$gx_deconv$gx_stars" ]] || die "--graxpert-psf needs --graxpert-deconv or --graxpert-stars"
+fi
+[[ -z "$denoise" || -z "$gx_denoise" ]] || die "use --denoise or --graxpert-denoise, not both"
+[[ -z "$gx_bg" || $rbf -eq 0 ]] || die "use --rbf or --graxpert-bg, not both"
+graxpert_script="${GRAXPERT_SCRIPT:-GraXpert-AI.py}"
+graxpert_args="${GRAXPERT_ARGS:-}"
+# graxpert_cmd OPERATION ARGS...: GRAXPERT_ARGS goes to denoise and deconvolution only;
+# background extraction always runs on the CPU and rejects arguments like -nogpu
+graxpert_cmd() {
+  if [[ "$1" == -bge ]]; then echo "pyscript $graxpert_script $*"
+  else echo "pyscript $graxpert_script $*${graxpert_args:+ $graxpert_args}"; fi
+}
+
+valid_crop() { [[ "$1" =~ ^[0-9]+(\.[0-9]+)?$ ]] && awk -v c="$1" 'BEGIN { exit !(c >= 0 && c < 90) }'; }
+[[ $crop_set -eq 0 ]] || valid_crop "$crop" || die "--crop must be a percentage between 0 and 90"
 
 # ---------------------------------------------------------------- locate the stack
 
@@ -271,11 +341,53 @@ run_step() {
   log="$dir/logs/linear-$step-$(date +%Y%m%d-%H%M%S).log"
   echo "== $step"
   if "${siril[@]}" -d "$dir" -s "$ssf" >"$log" 2>&1; then
+    # a Python script's errors don't fail its pyscript command, so Siril carries on
+    # with the image unchanged: treat the GraXpert script's errors as a failure
+    if grep -q '^pyscript ' "$ssf" && grep -q '^log: ERROR' "$log"; then
+      echo "   The GraXpert script failed in step '$step' (the image wasn't changed):" >&2
+      grep '^log: ERROR' "$log" | sed 's/^log: /   /' >&2
+      return 1
+    fi
     return 0
   fi
   echo "   Siril failed in step '$step'; last lines of $log:" >&2
   tail -n 15 "$log" | sed 's/^/   /' >&2
   return 1
+}
+
+# astro-measure, next to this script (ASTRO_MEASURE overrides)
+if [[ -n "${ASTRO_MEASURE:-}" ]]; then
+  read -r -a ameasure <<< "$ASTRO_MEASURE"
+else
+  ameasure=("$(dirname "$(readlink -f "$0")")/astro-measure")
+fi
+# measure WHAT FILE: print the result, the report indented on stderr; fails if it can't
+measure() {
+  local out log; log="$(mktemp)"
+  if out="$("${ameasure[@]}" "$1" "$2" 2>"$log")"; then
+    sed 's/^/         /' "$log" >&2; rm -f "$log"; echo "$out"
+  else
+    sed 's/^/         /' "$log" >&2; rm -f "$log"; return 1
+  fi
+}
+
+# newest FILE...: the most recently modified of FILE..., or nothing when there are none
+# (with nullglob an unmatched pattern gives no arguments, and a bare ls would list ".")
+newest() { [[ $# -gt 0 ]] || return 0; ls -t -- "$@" 2>/dev/null | head -n1; }
+
+# graxpert_hint STEP: after a failed step that used GraXpert, point at the usual causes
+graxpert_hint() {
+  local log; log="$(newest "$dir"/logs/linear-"$1"-*.log)"
+  [[ -n "$log" ]] && grep -qi graxpert "$log" || return 0
+  echo "   GraXpert step failed. Check that GraXpert is set in Siril's Preferences ->" >&2
+  echo "   Miscellaneous, its models are downloaded, and $graxpert_script is installed" >&2
+  echo "   (Scripts -> Get Scripts)." >&2
+  if grep -q 'Models directory not found: .*/\.var/app/org\.siril\.Siril/' "$log"; then
+    echo "   Siril runs as a flatpak, so the script looks for the models in Siril's own data" >&2
+    echo "   folder. GraXpert downloads them to ~/.local/share/GraXpert (run each of its AI" >&2
+    echo "   tools once in GraXpert if that folder is missing), then link it there:" >&2
+    echo "     ln -s ~/.local/share/GraXpert ~/.var/app/org.siril.Siril/data/GraXpert" >&2
+  fi
 }
 
 need() { [[ $dry_run -eq 1 || -f "$dir/$1.fit" ]] || die "$1.fit is missing; run the earlier steps first"; }
@@ -301,9 +413,11 @@ if should_run crop || should_run bg; then
     [[ -n "$w" && -n "$h" ]] || die "can't read the image size from $stack"
     read -r cx cy cw ch < <(awk -v w="$w" -v h="$h" -v c="$crop" \
       'BEGIN { mx = int(w * c / 200); my = int(h * c / 200); print mx, my, w - 2 * mx, h - 2 * my }')
-    echo "Crop:    ${w}x${h} -> ${cw}x${ch} (${crop}%)"
+    echo "         ${w}x${h} -> ${cw}x${ch}"
   fi
-  if [[ $rbf -eq 1 ]]; then sky="subsky -rbf -samples=$samples"; else sky="subsky $degree -samples=$samples"; fi
+  if [[ -n "$gx_bg" ]]; then sky="$(graxpert_cmd -bge -smoothing=$gx_bg)"
+  elif [[ $rbf -eq 1 ]]; then sky="subsky -rbf -samples=$samples"
+  else sky="subsky $degree -samples=$samples"; fi
   if should_run crop; then
     # the stack is linked in under a fixed name so its own name can't confuse Siril
     [[ $dry_run -eq 1 ]] || ln -sfn "$stack" "$dir/${name}_input.fit"
@@ -322,7 +436,7 @@ if should_run crop || should_run bg; then
     echo "save ${name}_bg"
     echo "autostretch -linked"
     echo "savejpg ${name}_bg_preview 90"
-  } | run_step "bg$sfx" || { rm -f "$dir/${name}_input.fit"; exit 1; }
+  } | run_step "bg$sfx" || { rm -f "$dir/${name}_input.fit"; graxpert_hint "bg$sfx"; exit 1; }
   rm -f "$dir/${name}_input.fit"
 fi
 
@@ -350,6 +464,11 @@ color_script() { # color_script CALIBRATION_COMMAND
   echo "update_key EQUINOX 2000."
   [[ $rmgreen -eq 0 ]] || echo "rmgreen"
   [[ -z "$denoise" ]] || echo "denoise -mod=$denoise"
+  # deconvolution before noise reduction: denoising first would smooth away the detail
+  # deconvolution restores
+  [[ -z "$gx_deconv" ]] || graxpert_cmd -deconv_obj -strength=$gx_deconv${psf:+ -psfsize=$psf}
+  [[ -z "$gx_stars" ]] || graxpert_cmd -deconv_stellar -strength=$gx_stars${psf:+ -psfsize=$psf}
+  [[ -z "$gx_denoise" ]] || graxpert_cmd -denoise -strength=$gx_denoise
   echo "save ${name}_linear"
   echo "autostretch -linked"
   echo "savejpg ${name}_linear_preview 90"
@@ -357,25 +476,74 @@ color_script() { # color_script CALIBRATION_COMMAND
 
 if should_run color; then
   need "${name}_bg"
+  psf="$gx_psf"
+  if [[ -n "$gx_deconv$gx_stars" && -z "$psf" ]]; then
+    if [[ $dry_run -eq 1 ]]; then
+      psf="<measured>"
+    else
+      echo "Measuring the FWHM on ${name}_bg.fit for deconvolution:"
+      if psf="$(measure fwhm "$dir/${name}_bg.fit")"; then
+        echo "   FWHM:  $psf px"
+      else
+        psf=""; echo "   WARNING: couldn't measure the FWHM; GraXpert's default (5 px) is used" >&2
+      fi
+    fi
+  fi
   spcc_cmd="spcc \"-oscsensor=$sensor\""
   [[ "${filter,,}" == none ]] || spcc_cmd+=" \"-oscfilter=$filter\""
   if [[ $no_color -eq 1 ]]; then
-    color_script "" | run_step "color$sfx" || exit 1
+    color_script "" | run_step "color$sfx" || { graxpert_hint "color$sfx"; exit 1; }
     [[ $dry_run -eq 1 ]] || echo "   color calibration: skipped (--no-color)"
   elif [[ $use_pcc -eq 1 ]]; then
-    color_script "pcc" | run_step "color$sfx" || exit 1
+    color_script "pcc" | run_step "color$sfx" || { graxpert_hint "color$sfx"; exit 1; }
     [[ $dry_run -eq 1 ]] || echo "   color calibration: PCC"
   elif color_script "$spcc_cmd" | run_step "color$sfx"; then
     [[ $dry_run -eq 1 ]] || echo "   color calibration: SPCC ($sensor, filter: $filter)"
   else
     echo "   SPCC failed (often a sensor or filter name that doesn't match Siril's list exactly)." >&2
     echo "   Falling back to PCC." >&2
-    color_script "pcc" | run_step "color-pcc$sfx" || exit 1
+    color_script "pcc" | run_step "color-pcc$sfx" || { graxpert_hint "color-pcc$sfx"; exit 1; }
     [[ $dry_run -eq 1 ]] || echo "   color calibration: PCC (fallback)"
   fi
 fi
 
 }
+
+# ---------------------------------------------------------------- the target's crop
+
+# One crop for all of a target's images, so the broadband and HOO images (and the
+# strict and full stacks) stay aligned for Star Recomposition.
+if [[ -n "$filter_dir" ]]; then target_out="$(dirname "$dir")"; else target_out="$dir"; fi
+crop_file="$target_out/astro-linear-crop"
+if should_run crop; then
+  if [[ $crop_set -eq 1 ]]; then
+    crop_from="given"
+  elif [[ -f "$crop_file" ]] && valid_crop "$(cat "$crop_file")"; then
+    crop="$(cat "$crop_file")"; crop_from="the target's saved crop, $crop_file"
+  else
+    # images processed before the crop was saved: keep the crop they were cut with
+    # (this image's own first, then the target's other images)
+    for ssf in "$dir/logs/linear-bg.ssf" "$target_out"/*/logs/linear-bg.ssf "$target_out"/logs/linear-bg.ssf; do
+      [[ -f "$ssf" ]] || continue
+      grep -q '^save .*_crop$' "$ssf" || continue     # a run that cropped
+      # crop X Y W H -> percent, rounded to 0.1 (the crop was cut from whole pixels)
+      crop="$(awk '$1 == "crop" { c = sprintf("%.1f", 200 * $2 / ($4 + 2 * $2)); sub(/\.0$/, "", c); print c; f = 1 }
+                   END { if (!f) print 0 }' "$ssf")"
+      crop_from="earlier crop of $(basename "$(dirname "$(dirname "$ssf")")"); -c to change it"; break
+    done
+    if [[ "$crop" == auto ]]; then
+      echo "Measuring the crop on $(basename "$stack"):"
+      if crop="$(measure crop "$stack")" && valid_crop "$crop"; then
+        crop_from="measured"
+      else
+        crop=20; crop_from="default; astro-measure couldn't measure it"
+        echo "   WARNING: couldn't measure the crop; using 20%" >&2
+      fi
+    fi
+  fi
+  echo "Crop:    ${crop}% ($crop_from)"
+  [[ $dry_run -eq 1 ]] || echo "$crop" > "$crop_file"
+fi
 
 sfx=""; linear_steps
 if [[ -n "$full" ]]; then
@@ -434,7 +602,7 @@ if [[ $starnet -eq 1 ]] && should_run stars; then
       echo "save ${name}_starless"
     fi
   } | run_step stars || {
-    log="$(ls -t "$dir"/logs/linear-stars-*.log 2>/dev/null | head -n1)"
+    log="$(newest "$dir"/logs/linear-stars-*.log)"
     if [[ -n "$log" ]] && grep -qiE 'starnet.*(not found|fail|error|cannot|no such)|(not found|fail|error|cannot).*starnet' "$log"; then
       echo "   Is StarNet installed and its location set in Siril's preferences?" >&2
     fi

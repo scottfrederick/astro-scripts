@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""
+astro-measure: measure deep-sky data so the other scripts don't have to guess.
+
+  astro-measure fwhm [options] FILE
+  astro-measure crop [options] FILE
+  astro-measure moon [options] FILE|DIR [FILE|DIR ...]
+
+fwhm   Median FWHM of the stars in a linear image, in pixels. Stars are found
+       above 5 sigma of the local background; saturated, crowded and edge stars
+       are left out. Each star's FWHM comes from a Gaussian fit to its radial
+       profile, the same measure Siril reports, and the median is taken.
+       Prints the FWHM; astro-linear uses it for GraXpert deconvolution.
+
+crop   How much to crop off a stack, as the percent of width and height that
+       astro-linear --crop takes. Two things are measured: field curvature (the
+       stars' FWHM and elongation against distance from the centre: the crop keeps
+       the largest centred rectangle whose corners stay within --fwhm-limit of the
+       centre's FWHM and --elong-limit of its elongation; relative to the centre,
+       so trailing across the whole field isn't taken for curvature) and the
+       stacking edges (the bands
+       along each edge where the noise is more than --noise-limit times the
+       centre's, because fewer frames cover them). The larger of the two wins.
+       Prints the percent.
+
+moon   Whether light frames were shot with the Moon up. The Moon's altitude and
+       illumination are computed for every frame from DATE-OBS, EXPTIME and the
+       site (SITELAT, SITELONG, as the ASIAIR writes them). A frame counts as
+       moonlit when the Moon is more than 5 degrees up and more than 15% lit; a
+       session counts as moonlit when at least 20% of its frames are. Takes FITS
+       files, Light folders or session folders (with a Light folder). Prints one
+       line per session, then "moonlit" or "dark" for the whole set.
+
+Every report line goes to stderr; stdout gets only the result (a number, or
+moonlit/dark), so the scripts can capture it. Exit status 2 when there's too little
+to measure (too few stars, no usable headers).
+
+Options:
+  -v, --verbose        more detail (fwhm/crop: per-zone table; moon: per-frame)
+  -q, --quiet          no report, just the result
+      --channel C      fwhm/crop: r, g, b or mean of a color image (default g)
+      --fwhm-limit F   crop: corner FWHM allowed, relative to the centre (default 1.25)
+      --elong-limit E  crop: corner elongation allowed, relative to the centre
+                       (default 1.2)
+      --noise-limit N  crop: edge noise allowed, relative to the centre (default 1.3)
+      --max-crop P     crop: never more than this percent (default 40)
+  -h, --help           show this help
+
+Examples:
+  astro-measure fwhm ~/Astro/M33-processed/broadband/M33_broadband_bg.fit
+  astro-measure crop -v ~/Astro/IC1805-processed/broadband/result_12360s.fit
+  astro-measure moon ~/Astro/M33/broadband/*/
+"""
+
+import argparse
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+from astropy.io import fits
+
+MIN_STARS = 30
+
+
+class TooLittle(Exception):
+    """Not enough in the data to measure."""
+
+
+def log(msg, args):
+    if not args.quiet:
+        print(msg, file=sys.stderr)
+
+
+# ---------------------------------------------------------------- image helpers
+
+def load_mono(path, channel):
+    data = fits.getdata(path).astype(np.float32)
+    if data.ndim == 3:
+        if channel == "mean":
+            data = data.mean(axis=0)
+        else:
+            data = data[{"r": 0, "g": 1, "b": 2}[channel]] if data.shape[0] >= 3 else data[0]
+    if data.ndim != 2:
+        raise TooLittle(f"unexpected image shape {data.shape}")
+    return np.nan_to_num(data)
+
+
+def tile_stats(img, tile):
+    """Median and robust sigma (MAD) of each tile, as arrays of tile rows x cols."""
+    h, w = img.shape
+    ny, nx = h // tile, w // tile
+    t = img[:ny * tile, :nx * tile].reshape(ny, tile, nx, tile).swapaxes(1, 2).reshape(ny, nx, -1)
+    med = np.median(t, axis=2)
+    mad = np.median(np.abs(t - med[..., None]), axis=2) * 1.4826
+    return med, mad
+
+
+def upsample(grid, tile, shape):
+    """Nearest-neighbour upsampling of a tile grid back to image size (edges extended)."""
+    up = np.repeat(np.repeat(grid, tile, axis=0), tile, axis=1)
+    h, w = shape
+    up = np.pad(up, ((0, max(0, h - up.shape[0])), (0, max(0, w - up.shape[1]))), mode="edge")
+    return up[:h, :w]
+
+
+def box3(img):
+    """3x3 mean, via shifted sums (keeps single hot pixels from looking like stars)."""
+    p = np.pad(img, 1, mode="edge")
+    out = np.zeros_like(img)
+    for dy in range(3):
+        for dx in range(3):
+            out += p[dy:dy + img.shape[0], dx:dx + img.shape[1]]
+    return out / 9.0
+
+
+def find_stars(img, args, max_stars=3000):
+    """Return a list of (x, y, fwhm, elongation) for isolated, unsaturated stars."""
+    tile = 64
+    med, mad = tile_stats(img, tile)
+    bkg = upsample(med, tile, img.shape)
+    noise = upsample(np.maximum(mad, 1e-12), tile, img.shape)
+    sub = img - bkg
+    sm = box3(sub)
+
+    # local maxima of the smoothed image above 5 sigma
+    c = sm[1:-1, 1:-1]
+    peak = c > 5 * noise[1:-1, 1:-1]
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy or dx:
+                peak &= c >= sm[1 + dy:sm.shape[0] - 1 + dy, 1 + dx:sm.shape[1] - 1 + dx]
+    ys, xs = np.nonzero(peak)
+    ys += 1
+    xs += 1
+    if len(ys) == 0:
+        return []
+
+    sat = 0.9 * float(img.max())
+    r = 12                      # half-size of the box each star is measured in
+    h, w = img.shape
+    keep = (ys >= r) & (ys < h - r) & (xs >= r) & (xs < w - r) & (img[ys, xs] < sat)
+    ys, xs = ys[keep], xs[keep]
+    order = np.argsort(-sm[ys, xs])          # brightest first
+    ys, xs = ys[order], xs[order]
+
+    # isolation: no brighter peak within r pixels
+    taken = np.zeros((h // r + 2, w // r + 2), dtype=bool)
+    stars = []
+    yy, xx = np.mgrid[-r:r + 1, -r:r + 1]
+    for y, x in zip(ys, xs):
+        gy, gx = y // r, x // r
+        if taken[gy - 1:gy + 2, gx - 1:gx + 2].any():
+            taken[gy, gx] = True
+            continue
+        taken[gy, gx] = True
+        box = sub[y - r:y + r + 1, x - r:x + r + 1]
+        pk = box[r, r]
+        if pk <= 0:
+            continue
+        above = box >= pk / 2
+        # only the half-max region connected to the centre (crude: within the box,
+        # pixels above half max that are closer to the centre than any gap)
+        area = int(above.sum())
+        if area < 3 or area > 0.5 * box.size:
+            continue                        # hot pixel, or a blob / nebula knot
+        wts = np.where(above, box, 0.0)
+        tot = wts.sum()
+        cy = (wts * yy).sum() / tot
+        cx = (wts * xx).sum() / tot
+        myy = (wts * (yy - cy) ** 2).sum() / tot
+        mxx = (wts * (xx - cx) ** 2).sum() / tot
+        mxy = (wts * (yy - cy) * (xx - cx)).sum() / tot
+        tr, det = mxx + myy, mxx * myy - mxy ** 2
+        disc = math.sqrt(max(tr * tr / 4 - det, 0.0))
+        l1, l2 = tr / 2 + disc, max(tr / 2 - disc, 1e-9)
+        elong = math.sqrt(l1 / l2)
+        # FWHM from a Gaussian fit to the radial profile: ln(I) = a - r^2 / (2 sigma^2),
+        # a weighted linear fit on the pixels above 15% of the peak, with the
+        # background taken from the box's outer ring
+        r2 = (yy - cy) ** 2 + (xx - cx) ** 2
+        ring = box[r2 > (r - 2) ** 2]
+        vals = box - float(np.median(ring))
+        pk = float(vals[r, r])
+        sel = vals > 0.15 * pk
+        if sel.sum() < 5:
+            continue
+        v, q = vals[sel], r2[sel]
+        wv = v * v                                  # var(ln I) ~ 1 / I^2
+        A = np.vstack([np.ones_like(q), q]).T * np.sqrt(wv)[:, None]
+        coef, *_ = np.linalg.lstsq(A, np.log(v) * np.sqrt(wv), rcond=None)
+        if coef[1] >= 0:
+            continue
+        fwhm = 2.3548 * math.sqrt(-1.0 / (2.0 * coef[1]))
+        if not 0.8 < fwhm < r:
+            continue
+        stars.append((x + cx, y + cy, fwhm, elong))
+        if len(stars) >= max_stars:
+            break
+    return stars
+
+
+# ---------------------------------------------------------------- fwhm
+
+def cmd_fwhm(args):
+    img = load_mono(args.file, args.channel)
+    stars = find_stars(img, args)
+    if len(stars) < MIN_STARS:
+        raise TooLittle(f"only {len(stars)} usable stars")
+    f = np.array([s[2] for s in stars])
+    e = np.array([s[3] for s in stars])
+    fwhm = float(np.median(f))
+    log(f"{len(stars)} stars: FWHM median {fwhm:.2f} px "
+        f"(25-75%: {np.percentile(f, 25):.2f}-{np.percentile(f, 75):.2f}), "
+        f"elongation median {np.median(e):.2f}", args)
+    print(f"{fwhm:.2f}")
+
+
+# ---------------------------------------------------------------- crop
+
+def cmd_crop(args):
+    img = load_mono(args.file, args.channel)
+    h, w = img.shape
+    cx, cy = w / 2, h / 2
+    rmax = math.hypot(cx, cy)
+
+    # field curvature: FWHM and elongation in radial zones
+    stars = find_stars(img, args, max_stars=6000)
+    if len(stars) < MIN_STARS:
+        raise TooLittle(f"only {len(stars)} usable stars")
+    s = np.array(stars)
+    rr = np.hypot(s[:, 0] - cx, s[:, 1] - cy) / rmax
+    centre = rr < 0.3
+    if centre.sum() < 10:
+        raise TooLittle("too few stars near the centre")
+    f0 = float(np.median(s[centre, 2]))
+    e0 = float(np.median(s[centre, 3]))
+    zones = np.linspace(0.3, 1.0, 8)
+    r_ok = 1.0
+    rows = []
+    for lo, hi in zip(zones[:-1], zones[1:]):
+        z = (rr >= lo) & (rr < hi)
+        if z.sum() < 8:
+            rows.append((lo, hi, int(z.sum()), None, None))
+            continue
+        fz = float(np.median(s[z, 2])) / f0
+        ez = float(np.median(s[z, 3])) / e0
+        rows.append((lo, hi, int(z.sum()), fz, ez))
+        if r_ok == 1.0 and (fz > args.fwhm_limit or ez > args.elong_limit):
+            r_ok = lo
+    # the centred rectangle (same aspect) whose corners sit at r_ok
+    curv_pct = (1.0 - r_ok) * 100.0
+
+    # stacking edges: bands of high noise along each side
+    tile = 64
+    _, mad = tile_stats(img, tile)
+    ny, nx = mad.shape
+    n0 = float(np.median(mad[ny // 3:2 * ny // 3, nx // 3:2 * nx // 3]))
+    def band(profile):            # tiles from the edge until the noise drops back
+        n = 0
+        for v in profile:
+            if v > args.noise_limit * n0:
+                n += 1
+            else:
+                break
+        return n
+    rows_noise = np.median(mad, axis=1)
+    cols_noise = np.median(mad, axis=0)
+    edge_y = max(band(rows_noise), band(rows_noise[::-1])) * tile
+    edge_x = max(band(cols_noise), band(cols_noise[::-1])) * tile
+    edge_pct = max(200.0 * edge_y / h, 200.0 * edge_x / w)
+
+    pct = min(max(curv_pct, edge_pct), args.max_crop)
+    pct = int(math.ceil(pct - 1e-6))
+
+    if args.verbose and not args.quiet:
+        print(f"centre: FWHM {f0:.2f} px, elongation {e0:.2f}, from {int(centre.sum())} stars", file=sys.stderr)
+        print("  zone (r/rmax)  stars  FWHM/centre  elong/centre", file=sys.stderr)
+        for lo, hi, n, fz, ez in rows:
+            if fz is None:
+                print(f"  {lo:.2f}-{hi:.2f}     {n:5d}       -            -", file=sys.stderr)
+            else:
+                print(f"  {lo:.2f}-{hi:.2f}     {n:5d}     {fz:5.2f}        {ez:5.2f}", file=sys.stderr)
+    log(f"field curvature: stars good out to r = {r_ok:.2f} of the corner distance "
+        f"-> {curv_pct:.0f}%; stacking edges: {edge_x}px left/right, {edge_y}px top/bottom "
+        f"-> {edge_pct:.0f}%; crop {pct}%", args)
+    print(pct)
+
+
+# ---------------------------------------------------------------- moon
+
+def light_files(paths):
+    """Group FITS files by session: a file's session is the folder above its Light folder."""
+    sessions = {}
+    for p in map(Path, paths):
+        if p.is_dir():
+            d = p / "Light" if (p / "Light").is_dir() else p
+            files = sorted(d.glob("*.fit")) + sorted(d.glob("*.fits"))
+        else:
+            files = [p]
+        for f in files:
+            parent = f.parent.parent if f.parent.name == "Light" else f.parent
+            # keyed by the full path, shown as target/filter/session
+            key = parent.resolve()
+            sessions.setdefault(key, []).append(f)
+    return sessions
+
+
+def cmd_moon(args):
+    from astropy.coordinates import AltAz, EarthLocation, get_body
+    from astropy.time import Time
+    from astropy.utils import iers
+    import astropy.units as u
+    import warnings
+    # Moon altitudes don't need Earth-rotation data (UT1-UTC is under a second): never
+    # download it, and accept the bundled tables however old they are
+    iers.conf.auto_download = False
+    iers.conf.auto_max_age = None
+    if hasattr(iers.conf, "iers_degraded_accuracy"):
+        iers.conf.iers_degraded_accuracy = "ignore"
+    warnings.filterwarnings("ignore")
+
+    sessions = light_files(args.paths)
+    if not sessions:
+        raise TooLittle("no FITS files found")
+    any_moonlit = False
+    for key, files in sorted(sessions.items()):
+        name = "/".join(key.parts[-3:])
+        times, lat, lon = [], None, None
+        for f in files:
+            hd = fits.getheader(f)
+            if "DATE-OBS" not in hd:
+                continue
+            t = Time(hd["DATE-OBS"], format="isot", scale="utc")
+            times.append(t + float(hd.get("EXPTIME", hd.get("EXPOSURE", 0))) / 2 * u.s)
+            if lat is None and "SITELAT" in hd and "SITELONG" in hd:
+                lat, lon = float(hd["SITELAT"]), float(hd["SITELONG"])
+        if not times or lat is None:
+            log(f"{name}: no DATE-OBS or site coordinates in the headers; skipped", args)
+            continue
+        t = Time(times)
+        loc = EarthLocation(lat=lat * u.deg, lon=lon * u.deg)
+        frame = AltAz(obstime=t, location=loc)
+        moon = get_body("moon", t, loc)
+        sun = get_body("sun", t, loc)
+        alt = moon.transform_to(frame).alt.deg
+        elong = sun.separation(moon).rad
+        illum = (1 - np.cos(elong)) / 2
+        lit = (alt > 5) & (illum > 0.15)
+        frac = float(lit.mean())
+        moonlit = frac >= 0.2
+        any_moonlit |= moonlit
+        log(f"{name}: {len(t)} frames, Moon {illum.mean() * 100:.0f}% lit, up (>5 deg) in "
+            f"{frac * 100:.0f}% of them (max altitude {alt.max():.0f} deg) -> "
+            f"{'moonlit' if moonlit else 'dark'}", args)
+        if args.verbose and not args.quiet:
+            for f, a, i in zip(files, alt, illum):
+                print(f"   {f.name}: alt {a:5.1f}, {i * 100:3.0f}% lit", file=sys.stderr)
+    print("moonlit" if any_moonlit else "dark")
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    p = argparse.ArgumentParser(usage="%(prog)s fwhm|crop|moon [options] ...", add_help=False)
+    p.add_argument("command", nargs="?")
+    p.add_argument("paths", nargs="*")
+    p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("-q", "--quiet", action="store_true")
+    p.add_argument("--channel", choices=["r", "g", "b", "mean"], default="g")
+    p.add_argument("--fwhm-limit", type=float, default=1.25)
+    p.add_argument("--elong-limit", type=float, default=1.2)
+    p.add_argument("--noise-limit", type=float, default=1.3)
+    p.add_argument("--max-crop", type=float, default=40)
+    p.add_argument("-h", "--help", action="store_true")
+    args = p.parse_intermixed_args()
+    if args.help or not args.command:
+        print(__doc__.strip("\n"))
+        sys.exit(0 if args.help else 1)
+    try:
+        if args.command in ("fwhm", "crop"):
+            if len(args.paths) != 1:
+                p.error(f"{args.command} takes one FITS file")
+            args.file = args.paths[0]
+            (cmd_fwhm if args.command == "fwhm" else cmd_crop)(args)
+        elif args.command == "moon":
+            if not args.paths:
+                p.error("moon takes FITS files or folders")
+            cmd_moon(args)
+        else:
+            p.error(f"unknown command: {args.command}")
+    except TooLittle as e:
+        print(f"astro-measure: {e}", file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

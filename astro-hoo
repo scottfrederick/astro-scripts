@@ -110,7 +110,9 @@ fi
 [[ "$proc" != *" "* ]] || die "path contains a space, which Siril scripts can't handle: $proc"
 target="$(basename "${proc%-processed}")"
 
-newest() { local f; f="$(ls -t "$@" 2>/dev/null | head -n1)"; echo "$f"; }
+# newest FILE...: the most recently modified of FILE..., or nothing when there are none
+# (with nullglob an unmatched pattern gives no arguments, and a bare ls would list ".")
+newest() { [[ $# -gt 0 ]] || return 0; ls -t -- "$@" 2>/dev/null | head -n1; }
 
 nbdir="$proc/$nb_name"
 [[ -d "$nbdir" ]] || die "$nbdir not found (run astro-preprocess on the target's dualband folder first)"
