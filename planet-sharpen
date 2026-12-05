@@ -14,6 +14,18 @@ Output: <input name without .fits>_sharpened.fits next to the input (or in --out
 Defaults match the settings tuned on 2026-11-09 (FWHM 5.5, alpha 6000, 15 iterations,
 multiplicative method, Total Variation regularisation, 172x132 crop).
 
+With --bracket, nothing is sharpened for real: each input is instead deconvolved with every
+combination of the --fwhm, --alpha and --iters values (comma-separated lists), and the
+results are laid out on a labeled contact sheet to compare by eye. Without lists, --bracket
+tries FWHM 4.5,5.5,6.5 x iterations 10,15,25 at alpha 6000. Per input it writes to
+<out-dir>/bracket/<input name>/:
+  <name>_bracket_a<alpha>.png          one sheet per alpha: the unsharpened crop on top, then
+                                       a row per FWHM and a column per iteration count, all
+                                       with the same display stretch, so clipping and ringing
+                                       show as they are
+  <name>_f<fwhm>_a<alpha>_i<iters>.fits  each result, to inspect at 1:1 in Siril
+Then run planet-sharpen again with the values you picked. Use --only to bracket one clip.
+
 Siril is run headless via siril-cli; the org.siril.Siril flatpak is used if
 siril-cli is not on PATH. Set SIRIL_CLI (or --siril) to override, e.g. SIRIL_CLI="siril-cli".
 
@@ -22,9 +34,11 @@ Options:
       --only LIST         comma-separated clip times to include, e.g. 211008,211220
   -o, --out-dir DIR       write the outputs here instead of next to the inputs
       --size WxH          crop size (default 172x132)
-      --fwhm N            Gaussian PSF FWHM in px (default 5.5)
-      --alpha N           regularisation strength (default 6000)
-      --iters N           iterations (default 15)
+      --fwhm N[,N...]     Gaussian PSF FWHM in px (default 5.5; lists need --bracket)
+      --alpha N[,N...]    regularisation strength (default 6000)
+      --iters N[,N...]    iterations (default 15)
+      --bracket           compare value combinations on a contact sheet (see above)
+      --zoom N            contact sheet enlargement, whole pixels (default 2)
       --regularization R  tv = Total Variation, fh = Frobenius/Hessian, or none (default tv)
       --gradient-descent  use gradient descent instead of the multiplicative method
       --suffix S          output name suffix (default _sharpened)
@@ -37,6 +51,8 @@ Examples:
   planet-sharpen ~/Astro/Saturn-processed/2026-11-09 --dry-run
   planet-sharpen ~/Astro/Saturn-processed/2026-11-09
   planet-sharpen DIR --only 211008,211220,212620 --fwhm 5 --iters 12
+  planet-sharpen DIR --only 211008 --bracket
+  planet-sharpen DIR --only 211008 --bracket --fwhm 5,5.5,6 --iters 12,15,20 --alpha 3000,6000
 """
 
 import argparse
@@ -44,7 +60,9 @@ import os
 import shutil
 import subprocess
 import sys
+import struct
 import tempfile
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -83,6 +101,137 @@ def find_siril(explicit: str | None) -> list:
     sys.exit("siril-cli not found (neither on PATH nor as the org.siril.Siril flatpak).")
 
 
+# --- contact sheet ----------------------------------------------------------------------
+# A 5x7 bitmap font and a minimal PNG writer, so the sheet needs nothing beyond numpy.
+
+_GLYPHS = {
+    "0": " ### |#   #|#  ##|# # #|##  #|#   #| ### ", "1": "  #  | ##  |  #  |  #  |  #  |  #  | ### ",
+    "2": " ### |#   #|    #|   # |  #  | #   |#####", "3": "#####|   # |  #  |   # |    #|#   #| ### ",
+    "4": "   # |  ## | # # |#  # |#####|   # |   # ", "5": "#####|#    |#### |    #|    #|#   #| ### ",
+    "6": "  ## | #   |#    |#### |#   #|#   #| ### ", "7": "#####|    #|   # |  #  | #   | #   | #   ",
+    "8": " ### |#   #|#   #| ### |#   #|#   #| ### ", "9": " ### |#   #|#   #| ####|    #|   # | ##  ",
+    "A": " ### |#   #|#   #|#####|#   #|#   #|#   #", "B": "#### |#   #|#   #|#### |#   #|#   #|#### ",
+    "C": " ### |#   #|#    |#    |#    |#   #| ### ", "D": "#### |#   #|#   #|#   #|#   #|#   #|#### ",
+    "E": "#####|#    |#    |#### |#    |#    |#####", "F": "#####|#    |#    |#### |#    |#    |#    ",
+    "G": " ### |#   #|#    |# ###|#   #|#   #| ####", "H": "#   #|#   #|#   #|#####|#   #|#   #|#   #",
+    "I": " ### |  #  |  #  |  #  |  #  |  #  | ### ", "J": "  ###|   # |   # |   # |   # |#  # | ##  ",
+    "K": "#   #|#  # |# #  |##   |# #  |#  # |#   #", "L": "#    |#    |#    |#    |#    |#    |#####",
+    "M": "#   #|## ##|# # #|# # #|#   #|#   #|#   #", "N": "#   #|#   #|##  #|# # #|#  ##|#   #|#   #",
+    "O": " ### |#   #|#   #|#   #|#   #|#   #| ### ", "P": "#### |#   #|#   #|#### |#    |#    |#    ",
+    "Q": " ### |#   #|#   #|#   #|# # #|#  # | ## #", "R": "#### |#   #|#   #|#### |# #  |#  # |#   #",
+    "S": " ####|#    |#    | ### |    #|    #|#### ", "T": "#####|  #  |  #  |  #  |  #  |  #  |  #  ",
+    "U": "#   #|#   #|#   #|#   #|#   #|#   #| ### ", "V": "#   #|#   #|#   #|#   #|#   #| # # |  #  ",
+    "W": "#   #|#   #|#   #|# # #|# # #|# # #| # # ", "X": "#   #|#   #| # # |  #  | # # |#   #|#   #",
+    "Y": "#   #|#   #| # # |  #  |  #  |  #  |  #  ", "Z": "#####|    #|   # |  #  | #   |#    |#####",
+    ".": "     |     |     |     |     | ##  | ##  ", "-": "     |     |     | ### |     |     |     ",
+    "_": "     |     |     |     |     |     |#####", ":": "     | ##  | ##  |     | ##  | ##  |     ",
+}
+_SCALE = 2                                   # font pixels per glyph pixel
+_LINE = 7 * _SCALE + 8                       # height of a text line, with padding
+
+
+def draw_text(img: np.ndarray, x: int, y: int, text: str):
+    """Draw text in white onto an (h, w, 3) uint8 image, top-left at (x, y); clipped."""
+    for ch in text.upper():
+        glyph = _GLYPHS.get(ch)
+        if glyph:
+            for gy, row in enumerate(glyph.split("|")):
+                for gx, c in enumerate(row):
+                    if c == "#":
+                        y0, x0 = y + gy * _SCALE, x + gx * _SCALE
+                        img[y0:y0 + _SCALE, x0:x0 + _SCALE] = 255
+        x += 6 * _SCALE
+
+
+def write_png(path: Path, img: np.ndarray):
+    """Write an (h, w, 3) uint8 image as an 8-bit RGB PNG."""
+    h, w, _ = img.shape
+    raw = b"".join(b"\x00" + img[r].tobytes() for r in range(h))
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n"
+                     + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                     + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def load_rgb(path: Path) -> np.ndarray:
+    """A FITS image as (h, w, 3) float, top row first (FITS stores rows bottom-up)."""
+    raw = fits.getdata(path)
+    data = raw.astype(np.float32)
+    if np.issubdtype(raw.dtype, np.integer):               # 16-bit: to Siril's 0-1 float range
+        data /= 65535.0
+    if data.ndim == 2:
+        data = np.stack([data] * 3)
+    return np.moveaxis(data, 0, -1)[::-1]
+
+
+def contact_sheet(title: str, original: Path, grid: list, out: Path, zoom: int):
+    """Lay out the unsharpened crop and a grid of (label, path) rows on one PNG.
+    Every tile gets the original's display stretch, so overshoot clips as it would."""
+    ref = load_rgb(original)
+    lo, hi = np.percentile(ref, 1), np.percentile(ref, 99.9)
+    hi = hi if hi > lo else lo + 1
+    def tile(img):
+        v = np.clip((img - lo) / (hi - lo), 0, 1)
+        return np.repeat(np.repeat((v * 255 + 0.5).astype(np.uint8), zoom, 0), zoom, 1)
+    th, tw = ref.shape[0] * zoom, ref.shape[1] * zoom
+    cols, gap = max(len(r) for r in grid), 8
+    width = max(cols * (tw + gap) + gap, len(title) * 6 * _SCALE + 2 * gap)
+    height = _LINE + (len(grid) + 1) * (th + _LINE + gap) + gap
+    sheet = np.zeros((height, width, 3), np.uint8)
+    draw_text(sheet, gap, 6, title)
+    rows = [[("ORIGINAL", original)]] + grid
+    for r, row in enumerate(rows):
+        y = _LINE + r * (th + _LINE + gap) + gap
+        for c, (label, path) in enumerate(row):
+            x = gap + c * (tw + gap)
+            sheet[y:y + th, x:x + tw] = tile(load_rgb(path))
+            draw_text(sheet, x, y + th + 4, label)
+    write_png(out, sheet)
+
+
+def parse_list(value: str | None, default: list, cast, name: str) -> list:
+    if value is None:
+        return default
+    try:
+        return [cast(v) for v in value.split(",") if v.strip()]
+    except ValueError:
+        sys.exit(f"--{name}: expected a number or a comma-separated list, got {value!r}")
+
+
+def fmt(v) -> str:
+    return f"{v:g}"
+
+
+def collect_bracket(work: Path, name: str, src: Path, out: Path, fwhms, alphas, iters,
+                    combos, args) -> int:
+    """Move one input's bracket results to OUT with readable names and draw its sheets.
+    Returns 1 when every combination was produced, else 0."""
+    orig = work / f"{name}_orig.fits"
+    missing = [c for c in combos if not (work / f"{name}_f{c[0]}_a{c[1]}_i{c[2]}.fits").exists()]
+    if not orig.exists() or missing:
+        print(f"  FAILED: {src.name} ({len(missing)} of {len(combos)} results missing)")
+        return 0
+    out.mkdir(parents=True, exist_ok=True)
+    for old in [*out.glob(f"{src.stem}_bracket_a*.png"), *out.glob(f"{src.stem}_f*_a*_i*.fits")]:
+        old.unlink()                                       # an earlier grid (--force)
+    shutil.move(str(orig), out / f"{src.stem}_orig.fits")
+    paths = {}
+    for fi, ai, ii in combos:
+        dest = out / f"{src.stem}_f{fmt(fwhms[fi])}_a{fmt(alphas[ai])}_i{iters[ii]}.fits"
+        shutil.move(str(work / f"{name}_f{fi}_a{ai}_i{ii}.fits"), dest)
+        paths[fi, ai, ii] = dest
+    method = "GD" if args.gradient_descent else "MUL"
+    for ai, alpha in enumerate(alphas):
+        grid = [[(f"F{fmt(f)} I{n}", paths[fi, ai, ii]) for ii, n in enumerate(iters)]
+                for fi, f in enumerate(fwhms)]
+        title = f"{src.stem}  ALPHA {fmt(alpha)}  {args.regularization} {method}"
+        sheet = out / f"{src.stem}_bracket_a{fmt(alpha)}.png"
+        contact_sheet(title, out / f"{src.stem}_orig.fits", grid, sheet, args.zoom)
+        print(f"  wrote {sheet}")
+    return 1
+
+
 def main():
     p = argparse.ArgumentParser(usage="%(prog)s [options] DIR")
     p.format_help = lambda: __doc__  # --help prints the docstring
@@ -91,9 +240,11 @@ def main():
     p.add_argument("--only", default=None)
     p.add_argument("-o", "--out-dir", type=Path, default=None)
     p.add_argument("--size", "--crop", default="172x132")
-    p.add_argument("--fwhm", type=float, default=5.5)
-    p.add_argument("--alpha", type=float, default=6000)
-    p.add_argument("--iters", type=int, default=15)
+    p.add_argument("--fwhm", default=None)
+    p.add_argument("--alpha", default=None)
+    p.add_argument("--iters", default=None)
+    p.add_argument("--bracket", action="store_true")
+    p.add_argument("--zoom", type=int, default=2)
     p.add_argument("--regularization", choices=["tv", "fh", "none"], default="tv")
     p.add_argument("--gradient-descent", action="store_true")
     p.add_argument("--suffix", default="_sharpened")
@@ -106,6 +257,16 @@ def main():
     out_dir = (args.out_dir or folder).expanduser().resolve()
     cw, ch = (int(v) for v in args.size.lower().split("x"))
     only = {t.strip() for t in args.only.split(",")} if args.only else None
+    bracket = args.bracket
+    fwhms = parse_list(args.fwhm, [4.5, 5.5, 6.5] if bracket else [5.5], float, "fwhm")
+    alphas = parse_list(args.alpha, [6000.0], float, "alpha")
+    iters = parse_list(args.iters, [10, 15, 25] if bracket else [15], int, "iters")
+    if not (fwhms and alphas and iters):
+        sys.exit("--fwhm, --alpha and --iters need at least one value")
+    if not bracket and max(len(fwhms), len(alphas), len(iters)) > 1:
+        sys.exit("lists of --fwhm, --alpha or --iters values need --bracket")
+    if args.zoom < 1:
+        sys.exit("--zoom must be 1 or more")
 
     inputs = []
     for f in sorted(folder.glob(args.pattern)):
@@ -113,10 +274,16 @@ def main():
             continue
         if only and not any(t in f.name for t in only):
             continue
-        out = out_dir / f"{f.stem}{args.suffix}.fits"
-        if out.exists() and not args.force:
-            print(f"  skip (exists): {out.name}")
-            continue
+        if bracket:
+            out = out_dir / "bracket" / f.stem
+            if any(out.glob("*_bracket_*.png")) and not args.force:
+                print(f"  skip (bracket exists): {out}")
+                continue
+        else:
+            out = out_dir / f"{f.stem}{args.suffix}.fits"
+            if out.exists() and not args.force:
+                print(f"  skip (exists): {out.name}")
+                continue
         inputs.append((f, out))
     if not inputs:
         print("Nothing to do.")
@@ -125,21 +292,39 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="planet-sharpen-", dir=out_dir if not args.dry_run else None))
     reg = {"tv": " -tv", "fh": " -fh", "none": ""}[args.regularization]
     method = "" if args.gradient_descent else " -mul"
-    lines = ["requires 1.4.0", "setext fits", f'cd "{work}"',
-             f"makepsf manual -gaussian -fwhm={args.fwhm}"]
-    print(f"Processing {len(inputs)} file(s) from {folder}")
-    print(f"  crop {cw}x{ch}, FWHM {args.fwhm}, alpha {args.alpha:g}, {args.iters} iterations, "
+    combos = [(fi, ai, ii) for fi in range(len(fwhms)) for ai in range(len(alphas))
+              for ii in range(len(iters))]
+    lines = ["requires 1.4.0", "setext fits", f'cd "{work}"']
+    if bracket:
+        lines.append("set32bits")                          # every tile in the same data format
+    else:
+        lines.append(f"makepsf manual -gaussian -fwhm={fmt(fwhms[0])}")
+    print(f"{'Bracketing' if bracket else 'Processing'} {len(inputs)} file(s) from {folder}")
+    print(f"  crop {cw}x{ch}, FWHM {','.join(map(fmt, fwhms))}, alpha {','.join(map(fmt, alphas))}, "
+          f"iterations {','.join(map(str, iters))}, "
           f"{'multiplicative' if not args.gradient_descent else 'gradient descent'}, "
           f"regularisation {args.regularization}")
+    if bracket:
+        print(f"  {len(combos)} combinations per file, {len(combos) * len(inputs)} deconvolutions")
     for i, (src, out) in enumerate(inputs, 1):
         (x, y, w, h), extent = planet_crop(src, cw, ch)
         name = f"img{i:02d}"
         if not args.dry_run:
             (work / f"{name}.fits").symlink_to(src)        # space-free names for Siril
-        lines += [f"load {name}", f"crop {x} {y} {w} {h}",
-                  f"rl -alpha={args.alpha:g} -iters={args.iters}{reg}{method}",
-                  f"save {name}_out"]
         print(f"  {src.name}: planet {extent[0]}x{extent[1]} px, crop x={x} y={y} {w}x{h}")
+        if not bracket:
+            lines += [f"load {name}", f"crop {x} {y} {w} {h}",
+                      f"rl -alpha={fmt(alphas[0])} -iters={iters[0]}{reg}{method}",
+                      f"save {name}_out"]
+            continue
+        # the unsharpened crop, saved by Siril too so every tile has the same data format
+        lines += [f"load {name}", f"crop {x} {y} {w} {h}", f"save {name}_orig"]
+        for fi, ai, ii in combos:
+            if ai == 0 and ii == 0:                        # a new PSF for each FWHM
+                lines.append(f"makepsf manual -gaussian -fwhm={fmt(fwhms[fi])}")
+            lines += [f"load {name}", f"crop {x} {y} {w} {h}",
+                      f"rl -alpha={fmt(alphas[ai])} -iters={iters[ii]}{reg}{method}",
+                      f"save {name}_f{fi}_a{ai}_i{ii}"]
     script = "\n".join(lines) + "\n"
 
     if args.dry_run:
@@ -154,6 +339,10 @@ def main():
 
     done = 0
     for i, (src, out) in enumerate(inputs, 1):
+        if bracket:
+            done += collect_bracket(work, f"img{i:02d}", src, out, fwhms, alphas, iters,
+                                    combos, args)
+            continue
         produced = work / f"img{i:02d}_out.fits"
         if produced.exists():
             shutil.move(str(produced), out)
@@ -161,6 +350,10 @@ def main():
             done += 1
         else:
             print(f"  FAILED: {src.name}")
+    if bracket and done:
+        print("\nPick a tile, then sharpen with its values (F = --fwhm, I = --iters, the sheet's\n"
+              "alpha = --alpha):\n"
+              f"  planet-sharpen {folder} --fwhm F --alpha A --iters I")
     if done == len(inputs):
         shutil.rmtree(work)
     else:

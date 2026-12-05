@@ -125,6 +125,23 @@ Crops each stack around the planet and applies Richardson-Lucy deconvolution in 
 
 Outputs as  `+<clip>_pss_rgb_sharpened.fits+`.
 
+The defaults (FWHM 5.5, alpha 6000, 15 iterations) were tuned on one night; seeing differs from
+night to night, so to pick values for a new session, bracket one clip first:
+
+[source,sh]
+----
+planet-sharpen ~/Astro/Saturn-processed/2026-11-09 --only 211008 --bracket
+planet-sharpen ~/Astro/Saturn-processed/2026-11-09 --only 211008 --bracket -f \
+    --fwhm 5,5.5,6 --iters 12,15,20 --alpha 3000,6000    # narrow in around the best tile
+----
+
+This deconvolves the clip with every combination of the values and writes a contact sheet per
+alpha, `+bracket/<clip>/<clip>_bracket_a<alpha>.png+`: the unsharpened crop on top, then a row per
+FWHM and a column per iteration count, all with the same display stretch. Look for the tile
+with the most detail before ringing, dark rims at the limb or noise appear; each tile is also
+saved as FITS to inspect at 1:1 in Siril. Then sharpen every clip with those values, e.g.
+`+planet-sharpen DIR --fwhm 5.5 --alpha 6000 --iters 20+`.
+
 To stack several stacks together in Siril instead, first bring them to the same size with
 `+planet-crop DIR/*_pss_rgb.fits -o DIR/crop+`.
 
@@ -605,6 +622,18 @@ Output: <input name without .fits>_sharpened.fits next to the input (or in --out
 Defaults match the settings tuned on 2026-11-09 (FWHM 5.5, alpha 6000, 15 iterations,
 multiplicative method, Total Variation regularisation, 172x132 crop).
 
+With --bracket, nothing is sharpened for real: each input is instead deconvolved with every
+combination of the --fwhm, --alpha and --iters values (comma-separated lists), and the
+results are laid out on a labeled contact sheet to compare by eye. Without lists, --bracket
+tries FWHM 4.5,5.5,6.5 x iterations 10,15,25 at alpha 6000. Per input it writes to
+<out-dir>/bracket/<input name>/:
+  <name>_bracket_a<alpha>.png          one sheet per alpha: the unsharpened crop on top, then
+                                       a row per FWHM and a column per iteration count, all
+                                       with the same display stretch, so clipping and ringing
+                                       show as they are
+  <name>_f<fwhm>_a<alpha>_i<iters>.fits  each result, to inspect at 1:1 in Siril
+Then run planet-sharpen again with the values you picked. Use --only to bracket one clip.
+
 Siril is run headless via siril-cli; the org.siril.Siril flatpak is used if
 siril-cli is not on PATH. Set SIRIL_CLI (or --siril) to override, e.g. SIRIL_CLI="siril-cli".
 
@@ -613,9 +642,11 @@ Options:
       --only LIST         comma-separated clip times to include, e.g. 211008,211220
   -o, --out-dir DIR       write the outputs here instead of next to the inputs
       --size WxH          crop size (default 172x132)
-      --fwhm N            Gaussian PSF FWHM in px (default 5.5)
-      --alpha N           regularisation strength (default 6000)
-      --iters N           iterations (default 15)
+      --fwhm N[,N...]     Gaussian PSF FWHM in px (default 5.5; lists need --bracket)
+      --alpha N[,N...]    regularisation strength (default 6000)
+      --iters N[,N...]    iterations (default 15)
+      --bracket           compare value combinations on a contact sheet (see above)
+      --zoom N            contact sheet enlargement, whole pixels (default 2)
       --regularization R  tv = Total Variation, fh = Frobenius/Hessian, or none (default tv)
       --gradient-descent  use gradient descent instead of the multiplicative method
       --suffix S          output name suffix (default _sharpened)
@@ -628,6 +659,8 @@ Examples:
   planet-sharpen ~/Astro/Saturn-processed/2026-11-09 --dry-run
   planet-sharpen ~/Astro/Saturn-processed/2026-11-09
   planet-sharpen DIR --only 211008,211220,212620 --fwhm 5 --iters 12
+  planet-sharpen DIR --only 211008 --bracket
+  planet-sharpen DIR --only 211008 --bracket --fwhm 5,5.5,6 --iters 12,15,20 --alpha 3000,6000
 ----
 
 === planet-align
