@@ -761,7 +761,14 @@ ssf="$out/preprocess.ssf"
     echo "register $seq $reg_opts"
     # Siril remembers star detection settings between runs: restore the defaults
     [[ $relaxed -eq 0 ]] || echo "setfindstar reset"
-    echo "seqapplyreg $seq$apply_opts"
+    # a filtered seqapplyreg aborts when it filters out the reference frame, which the
+    # default framing needs; framing on the frames' centre of gravity has the same size
+    # and doesn't depend on it
+    if [[ -n "$apply_opts" ]]; then
+      echo "seqapplyreg $seq$apply_opts -framing=cog"
+    else
+      echo "seqapplyreg $seq"
+    fi
     echo "set32bits"
     if [[ $relaxed -eq 1 ]]; then
       echo "stack r_$seq rej 3 3 $stack_opts -out=${2}_full"
