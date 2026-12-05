@@ -354,9 +354,9 @@ astro-hdr --map ~/Astro/M42/broadband
 Registers the stacks onto the longest one in a chain, each onto the next longer one
 (stacks far apart in exposure have too few bright stars in common for Siril to match),
 measures the brightness ratio between neighbouring exposures, and replaces pixels nearing
-saturation with the next shorter stack on a smooth ramp -> `+~/Astro/M42-processed/broadband/result_HDR_<seconds>s.fit+`. Check the
-printed ratios against the exposure ratios, and `+hdr/blend_map.fit+` for where each set
-was used.
+saturation with the next shorter stack on a smooth ramp ->
+`+~/Astro/M42-processed/broadband/result_HDR_<seconds>s.fit+`. Check the printed ratios
+against the exposure ratios, and `+hdr/blend_map.fit+` for where each set was used.
 
 ==== 3. Linear processing, finish and export
 
@@ -368,6 +368,54 @@ astro-linear ~/Astro/M42-processed/broadband
 As for any deep-sky stack; outputs are named `+M42_broadband_HDR_*+`. The background is much
 darker than in a single stack, so stretch in stages (e.g. Generalised Hyperbolic Stretch)
 rather than with one autostretch.
+
+=== HDR with dual-band (HOO)
+
+The same with dual-band data (L-eXtreme), several exposure lengths mixed in
+`+~/Astro/M42/dualband/<night>/Light+`, e.g. 180 s, 30 s and 5 s subs, with darks at each.
+
+==== 1. Stack each exposure, as Ha and OIII
+
+[source,sh]
+----
+astro-preprocess -n --hdr ~/Astro/M42/dualband
+astro-preprocess --hdr ~/Astro/M42/dualband
+----
+
+Each exposure set is calibrated as CFA, split into Ha and OIII (`+seqextract_HaOIII+`,
+Ha upsampled to full size) and stacked per band, without output normalization ->
+`+~/Astro/M42-processed/dualband/hdr/<exposure>/result_Ha_<seconds>s.fit+` and
+`+result_OIII_<seconds>s.fit+`. `+--relaxed+` and `+--best+` work as for any set.
+
+==== 2. Blend each band into HDR
+
+[source,sh]
+----
+astro-hdr --map ~/Astro/M42/dualband
+----
+
+All the stacks are registered in one Siril run onto the longest Ha stack: each band in a
+chain as above, joined by one link between the least saturated Ha and OIII stacks, where
+star brightnesses haven't been scrambled by clipping. Ha and OIII are then blended
+separately ->
+`+~/Astro/M42-processed/dualband/result_HDR_Ha_<seconds>s.fit+` and
+`+result_HDR_OIII_<seconds>s.fit+`, in the same frame. OIII often doesn't saturate even in
+the longest set; a band whose longer stack has almost no pixels at its saturation level is
+kept unblended from there (the output says so, and the shorter stacks aren't registered),
+since they would only add noise.
+
+==== 3. Combine into HOO, then as above
+
+[source,sh]
+----
+astro-hoo ~/Astro/M42
+astro-linear ~/Astro/M42-processed/broadband
+astro-linear ~/Astro/M42-processed/HOO
+----
+
+`+astro-hoo+` uses the `+result_HDR_Ha/OIII+` pair when it's newer than `+result_Ha/OIII+`
+and writes `+HOO/result_HDR_<seconds>s.fit+` (astro-linear outputs `+M42_HOO_HDR_*+`). Full
+stacks from `+--relaxed+` aren't HDR, so they aren't used with it.
 
 == Deep-sky processing notes
 
@@ -748,7 +796,12 @@ exposure is stacked. --hdr stacks each exposure on its own, across all sessions,
 (e.g. hdr/60s, hdr/10s, hdr/2s, hdr/0.5s), each with darks of its own exposure. These
 stacks keep their linear scale (no output normalization), so astro-hdr can blend them
 by their real brightness ratio. --exposure stacks one set only, e.g. to restack the
-shortest set keeping only its sharpest frames: --exposure 0.5s --best 30.
+shortest set keeping only its sharpest frames: --exposure 0.5s --best 30. In the
+dualband folder each exposure set is calibrated as CFA, split into Ha and OIII and
+stacked per band, as usual for dual-band data:
+  <target>-processed/dualband/hdr/<exposure>/result_Ha_<seconds>s.fit
+  <target>-processed/dualband/hdr/<exposure>/result_OIII_<seconds>s.fit
+(with --relaxed, plus their fullstack_Ha/OIII), and astro-hdr blends each band.
 
 Siril is run headless via siril-cli; the org.siril.Siril flatpak is used if
 siril-cli is not on PATH. Set SIRIL_CLI to override, e.g. SIRIL_CLI="siril-cli".
@@ -773,7 +826,8 @@ Options:
       --best PCT       stack only the sharpest PCT percent of frames (by FWHM), for
                        lucky-imaging sets such as 0.5 s subs of a bright core
       --hdr            stack each exposure length on its own, into
-                       <filter>/hdr/<exposure> (for astro-hdr); not with dualband
+                       <filter>/hdr/<exposure> (for astro-hdr); in the dualband
+                       folder, Ha and OIII for each exposure
       --exposure EXP   stack only the lights at this exposure (as in the ASIAIR file
                        names: 0.5s, 60s), into <filter>/hdr/<exposure> unless -o
       --relaxed        register trailed frames too (relaxed star detection, shift/
@@ -804,6 +858,7 @@ Examples:
   astro-preprocess --lights-only --planet ~/Astro/Saturn-moons/none
   astro-preprocess --hdr ~/Astro/M42/broadband        (one stack per exposure)
   astro-preprocess --exposure 0.5s --best 30 ~/Astro/M42/broadband
+  astro-preprocess --hdr ~/Astro/M42/dualband         (Ha and OIII per exposure)
   astro-preprocess -p ~/Astro/M33/none 2026-11-13
   astro-preprocess -n ~/Astro/M33
   cd ~/Astro/M33/none && astro-preprocess 2026-11-13
@@ -827,6 +882,10 @@ or one of its filter folders, and defaults to the current folder:
   ~/Astro/IC1805-processed/dualband/fullstack_OIII_<s>s.fit  astro-preprocess --relaxed
   ~/Astro/IC1805-processed/broadband/result_<s>s.fit         the stars
 
+HDR stacks from astro-hdr (dualband/result_HDR_Ha_<s>s.fit and result_HDR_OIII_<s>s.fit)
+are used instead of result_Ha/OIII when they're newer; the output is then named
+result_HDR_<seconds>s.fit, and full stacks aren't used (they aren't HDR).
+
 Ha and OIII are registered onto the star stack's green channel, so the HOO image
 has the star stack's exact frame: after astro-linear has run on both with the
 same crop, the HOO starless image and the star stack's star mask line up for Star
@@ -842,6 +901,7 @@ most nebula signal) and the stars, if it needs any, from result_<seconds>s.fit.
 
 Output goes to <target>-processed/HOO:
   result_<seconds>s.fit     linear HOO, named after the Ha stack's total exposure
+                            (result_HDR_<seconds>s.fit from HDR stacks)
   Ha.fit, OIII.fit          the aligned linear channels (OIII before matching)
   fullstack_<seconds>s.fit  linear HOO from the full stacks (--relaxed only)
   Ha_full.fit, OIII_full.fit  their aligned channels
@@ -886,6 +946,10 @@ The stacks come from astro-preprocess --hdr, one per exposure length:
   ~/Astro/M42-processed/broadband/hdr/10s/result_<seconds>s.fit
   ~/Astro/M42-processed/broadband/hdr/2s/result_<seconds>s.fit
   ~/Astro/M42-processed/broadband/hdr/0.5s/result_<seconds>s.fit
+or, from the dualband folder, an Ha and an OIII stack per exposure length:
+  ~/Astro/M42-processed/dualband/hdr/180s/result_Ha_<seconds>s.fit
+  ~/Astro/M42-processed/dualband/hdr/180s/result_OIII_<seconds>s.fit
+  ~/Astro/M42-processed/dualband/hdr/30s/...
 DIR is the filter folder (its -processed folder or its source folder), its hdr folder,
 or a target that has only one hdr folder, and defaults to the current folder.
 
@@ -893,7 +957,11 @@ Steps:
   1. register  Siril aligns the stacks onto the longest one in a chain: each stack is
                registered onto the next longer one, already aligned (star
                registration, shift/rotation/scale), so the two always have similar
-               star brightnesses and the same stars clipped
+               star brightnesses and the same stars clipped. With Ha and OIII, each
+               band has its own chain, and one link joins them: the least saturated
+               OIII stack is registered onto the least saturated Ha stack (the
+               longest that doesn't saturate), where neither has stars clipped. All
+               in one Siril run; both bands end up in the longest Ha stack's frame
   2. match     for each pair of neighbouring exposures, a straight-line fit over the
                pixels that are well exposed but unsaturated in both gives the
                brightness ratio and offset between them (checked against the ratio of
@@ -901,18 +969,31 @@ Steps:
   3. blend     starting from the longest stack, pixels nearing saturation are replaced
                by the next shorter stack, scaled to match, with a smooth ramp between
                --lo and --hi percent of the longer stack's saturation level so there's
-               no seam; each channel's own saturation level counts, and a pixel
-               switches as soon as any of its channels nears saturation
+               no seam. The saturation level is where it stops following the shorter
+               stack: in a flat-fielded stack the clip level varies with the flat, and
+               the lowest one counts. Each channel's own saturation level counts, and
+               a pixel switches as soon as any of its channels nears it. Ha and OIII
+               are blended separately. A stack with almost no pixels at its
+               saturation level has nothing to hand over, so the blend stops there
+               and the shorter stacks aren't even registered: a band whose longest
+               stack doesn't saturate (OIII often doesn't) is kept unblended, and the
+               output says so
   4. save      the result is scaled so its brightest pixel is 100%, keeping the
                header (coordinates, focal length) of the longest stack
 
 Output, in the filter folder:
-  result_HDR_<seconds>s.fit   linear HDR image, named after the total exposure of all
-                              sets; astro-linear picks it up as the folder's newest stack
+  result_HDR_<seconds>s.fit   linear HDR image, named after the total exposure of the
+                              sets used; astro-linear picks it up as the folder's
+                              newest stack
+  result_HDR_Ha_<seconds>s.fit, result_HDR_OIII_<seconds>s.fit
+                              the same for each band (dualband); astro-hoo prefers them
+                              over result_Ha/OIII_* when they're newer
   hdr/blend_map.fit           with --map: which set each pixel came from (0 = longest,
-                              1 = next, ...; fractions on the ramps)
+                              1 = next, ...; fractions on the ramps); blend_map_Ha.fit
+                              and blend_map_OIII.fit for dualband
 Next:
   astro-linear ~/Astro/M42-processed/broadband     -> M42_broadband_HDR_*
+  astro-hoo ~/Astro/M42                            -> HOO/result_HDR_<seconds>s.fit
 
 The background of the result is much darker than in a single stack (the brightest
 pixel of the shortest set sets 100%), so stretch it in stages, e.g. with Generalised
@@ -929,7 +1010,7 @@ Options:
       --relax-stars   relaxed star detection when registering (if the shortest stack
                       has too few stars to align)
       --no-register   the stacks are already aligned to each other; skip step 1
-      --map           also write hdr/blend_map.fit
+      --map           also write the blend map(s)
       --keep          keep the work folder (hdr/work)
   -n, --dry-run       show the sets and the Siril script, change nothing
   -h, --help          show this help
@@ -938,6 +1019,7 @@ Examples:
   astro-hdr ~/Astro/M42-processed/broadband
   cd ~/Astro/M42/broadband && astro-hdr --map
   astro-hdr --lo 60 --hi 85 ~/Astro/M42
+  astro-hdr ~/Astro/M42/dualband
 ----
 
 === astro-linear

@@ -10,6 +10,10 @@ The stacks come from astro-preprocess --hdr, one per exposure length:
   ~/Astro/M42-processed/broadband/hdr/10s/result_<seconds>s.fit
   ~/Astro/M42-processed/broadband/hdr/2s/result_<seconds>s.fit
   ~/Astro/M42-processed/broadband/hdr/0.5s/result_<seconds>s.fit
+or, from the dualband folder, an Ha and an OIII stack per exposure length:
+  ~/Astro/M42-processed/dualband/hdr/180s/result_Ha_<seconds>s.fit
+  ~/Astro/M42-processed/dualband/hdr/180s/result_OIII_<seconds>s.fit
+  ~/Astro/M42-processed/dualband/hdr/30s/...
 DIR is the filter folder (its -processed folder or its source folder), its hdr folder,
 or a target that has only one hdr folder, and defaults to the current folder.
 
@@ -17,7 +21,11 @@ Steps:
   1. register  Siril aligns the stacks onto the longest one in a chain: each stack is
                registered onto the next longer one, already aligned (star
                registration, shift/rotation/scale), so the two always have similar
-               star brightnesses and the same stars clipped
+               star brightnesses and the same stars clipped. With Ha and OIII, each
+               band has its own chain, and one link joins them: the least saturated
+               OIII stack is registered onto the least saturated Ha stack (the
+               longest that doesn't saturate), where neither has stars clipped. All
+               in one Siril run; both bands end up in the longest Ha stack's frame
   2. match     for each pair of neighbouring exposures, a straight-line fit over the
                pixels that are well exposed but unsaturated in both gives the
                brightness ratio and offset between them (checked against the ratio of
@@ -25,18 +33,31 @@ Steps:
   3. blend     starting from the longest stack, pixels nearing saturation are replaced
                by the next shorter stack, scaled to match, with a smooth ramp between
                --lo and --hi percent of the longer stack's saturation level so there's
-               no seam; each channel's own saturation level counts, and a pixel
-               switches as soon as any of its channels nears saturation
+               no seam. The saturation level is where it stops following the shorter
+               stack: in a flat-fielded stack the clip level varies with the flat, and
+               the lowest one counts. Each channel's own saturation level counts, and
+               a pixel switches as soon as any of its channels nears it. Ha and OIII
+               are blended separately. A stack with almost no pixels at its
+               saturation level has nothing to hand over, so the blend stops there
+               and the shorter stacks aren't even registered: a band whose longest
+               stack doesn't saturate (OIII often doesn't) is kept unblended, and the
+               output says so
   4. save      the result is scaled so its brightest pixel is 100%, keeping the
                header (coordinates, focal length) of the longest stack
 
 Output, in the filter folder:
-  result_HDR_<seconds>s.fit   linear HDR image, named after the total exposure of all
-                              sets; astro-linear picks it up as the folder's newest stack
+  result_HDR_<seconds>s.fit   linear HDR image, named after the total exposure of the
+                              sets used; astro-linear picks it up as the folder's
+                              newest stack
+  result_HDR_Ha_<seconds>s.fit, result_HDR_OIII_<seconds>s.fit
+                              the same for each band (dualband); astro-hoo prefers them
+                              over result_Ha/OIII_* when they're newer
   hdr/blend_map.fit           with --map: which set each pixel came from (0 = longest,
-                              1 = next, ...; fractions on the ramps)
+                              1 = next, ...; fractions on the ramps); blend_map_Ha.fit
+                              and blend_map_OIII.fit for dualband
 Next:
   astro-linear ~/Astro/M42-processed/broadband     -> M42_broadband_HDR_*
+  astro-hoo ~/Astro/M42                            -> HOO/result_HDR_<seconds>s.fit
 
 The background of the result is much darker than in a single stack (the brightest
 pixel of the shortest set sets 100%), so stretch it in stages, e.g. with Generalised
@@ -53,7 +74,7 @@ Options:
       --relax-stars   relaxed star detection when registering (if the shortest stack
                       has too few stars to align)
       --no-register   the stacks are already aligned to each other; skip step 1
-      --map           also write hdr/blend_map.fit
+      --map           also write the blend map(s)
       --keep          keep the work folder (hdr/work)
   -n, --dry-run       show the sets and the Siril script, change nothing
   -h, --help          show this help
@@ -62,6 +83,7 @@ Examples:
   astro-hdr ~/Astro/M42-processed/broadband
   cd ~/Astro/M42/broadband && astro-hdr --map
   astro-hdr --lo 60 --hi 85 ~/Astro/M42
+  astro-hdr ~/Astro/M42/dualband
 """
 
 import argparse
@@ -78,8 +100,15 @@ import numpy as np
 from astropy.io import fits
 
 FILTERS = ("none", "broadband", "narrowband", "dualband")
+BANDS = ("Ha", "OIII")
 FIT_MIN = 0.05        # fit only pixels above this fraction of saturation (clear of the noise)
 RATIO_TOLERANCE = 1.33
+CLIP_MIN = 1e-4       # a stack saturates if this fraction of its pixels is at its saturation level
+CLIP_LEVEL = 0.75     # ... or above this fraction of full scale: stacks without output
+                      # normalization keep the camera's scale, where clipping lands near
+                      # 1.0 divided by the flat (lower in the brightest part of the flat)
+LINEAR_FIT_MAX = 0.4  # first ratio fit: below this fraction of the 99.99th percentile
+BEND = 0.97           # the longer stack has saturated where it falls 3% below the prediction
 
 
 def die(msg):
@@ -120,18 +149,38 @@ def exposure_of(folder: Path):
 
 
 def find_sets(hdr: Path):
-    """[(seconds, stack)] for every exposure folder with a stack, longest first."""
-    sets = []
+    """(bands, {band: [(seconds, stack)]}) with each band's sets longest first. bands is
+    [None] for ordinary color stacks (result_<s>s.fit) or ["Ha", "OIII"] for dual-band
+    ones (result_Ha_<s>s.fit, result_OIII_<s>s.fit)."""
+    per_exp = {}                                         # seconds -> {band: stack}
     for d in sorted(hdr.iterdir()):
         if not d.is_dir() or d.name in ("work", "logs"):
             continue
         t = exposure_of(d)
-        stacks = [f for f in d.glob("result_*s.fit") if re.fullmatch(r"result_[0-9]+s\.fit", f.name)]
-        if t is None or not stacks:
-            print(f"  (skipping {d.name}: {'not an exposure folder' if t is None else 'no result_<seconds>s.fit'})")
+        if t is None:
+            print(f"  (skipping {d.name}: not an exposure folder)")
             continue
-        sets.append((t, max(stacks, key=lambda f: f.stat().st_mtime)))
-    return sorted(sets, key=lambda s: -s[0])
+        stacks = {}
+        for f in d.glob("result_*s.fit"):
+            m = re.fullmatch(r"result_(?:(Ha|OIII)_)?[0-9]+s\.fit", f.name)
+            if m:
+                stacks.setdefault(m.group(1), []).append(f)
+        if not stacks:
+            print(f"  (skipping {d.name}: no result_<seconds>s.fit)")
+            continue
+        per_exp[t] = {b: max(fs, key=lambda f: f.stat().st_mtime) for b, fs in stacks.items()}
+    kinds = {b for st in per_exp.values() for b in st}
+    if None in kinds and kinds & set(BANDS):
+        die(f"{hdr} mixes color stacks (result_<s>s.fit) and Ha/OIII stacks; keep one kind")
+    bands = [None] if None in kinds or not kinds else list(BANDS)
+    if bands != [None]:
+        for t, st in per_exp.items():
+            missing = [b for b in BANDS if b not in st]
+            if missing:
+                die(f"{hdr}/{t:g}s has no result_{missing[0]}_<seconds>s.fit; every exposure set "
+                    "needs both an Ha and an OIII stack (rerun astro-preprocess --hdr on dualband)")
+    sets = {b: sorted(((t, st[b]) for t, st in per_exp.items()), key=lambda s: -s[0]) for b in bands}
+    return bands, sets
 
 
 def livetime(path: Path, header) -> float:
@@ -139,6 +188,12 @@ def livetime(path: Path, header) -> float:
         return float(header["LIVETIME"])
     m = re.search(r"_([0-9]+)s\.fit$", path.name)
     return float(m.group(1)) if m else 0.0
+
+
+def label(band, t=None) -> str:
+    """'Ha 30s', '30s', 'Ha' ..."""
+    parts = ([band] if band else []) + ([fmt_s(t)] if t is not None else [])
+    return " ".join(parts)
 
 
 # ---------------------------------------------------------------- Siril
@@ -157,36 +212,83 @@ def siril_command():
 # exposure (60 s and 0.5 s) those differ: the bright stars clipped flat in the long stack
 # lose their brightness order, the short one keeps it, and matching fails. So each stack
 # is registered onto its next longer neighbour, which has already been aligned onto the
-# longest: pair k (in work/<k>) is hdr_00001 = the aligned stack k-1 (the longest itself
-# for k = 1) and hdr_00002 = stack k, giving work/<k>/r_hdr_00002.fit. Each stack is
-# interpolated once.
+# longest. Ha and OIII differ more: their stars have different brightness ratios (star
+# colours), so the one link between the bands goes where clipping doesn't scramble the
+# order further, between the least saturated stack of each band (the longest one that
+# doesn't saturate, else the least clipped); the OIII stacks then chain outwards from
+# there. Every pair is a two-image sequence in its own folder, work/<job>:
+# hdr_00001.fit = the reference, already in the final frame, and hdr_00002.fit = the
+# stack to align, giving work/<job>/r_hdr_00002.fit. Each stack is interpolated once,
+# and all pairs run in one Siril script, in order.
 
-def register_script(work: Path, nsets: int, relax: bool) -> str:
+def sets_used(clips):
+    """How many sets (longest first) a band uses: up to and including the first stack
+    that doesn't saturate, which has nothing to hand over to a shorter one."""
+    for k, c in enumerate(clips):
+        if c < CLIP_MIN:
+            return k + 1
+    return len(clips)
+
+
+def least_clipped(clips):
+    """Index of the longest stack that doesn't saturate, else of the least clipped."""
+    ok = [k for k, c in enumerate(clips) if c < CLIP_MIN]
+    return ok[0] if ok else int(np.argmin(clips))
+
+
+def plan_jobs(bands, sets, work: Path, clips):
+    """[job dicts] in run order, and aligned[band][k] (paths; None for sets a band doesn't
+    use, which aren't registered). clips[band][k] is each stack's clipped_fraction."""
+    chain = bands[0]
+    n = len(sets[chain])
+    use = {b: sets_used(clips[b]) for b in bands}
+    aligned = {b: [None] * n for b in bands}
+    aligned[chain][0] = sets[chain][0][1]               # the frame everything goes to
+    jobs = []
+
+    def add(name, b, k, rb, rk):
+        jobs.append({"name": name, "ref": aligned[rb][rk], "stack": sets[b][k][1], "band": b, "k": k,
+                     "onto": label(rb, sets[rb][rk][0]) + (" (aligned)" if (rb, rk) != (chain, 0) else "")})
+        aligned[b][k] = work / name / "r_hdr_00002.fit"
+
+    for k in range(1, use[chain]):
+        add(f"{chain}{k}" if chain else str(k), chain, k, chain, k - 1)
+    for b in bands[1:]:
+        # the least clipped stack is the last one used (or, if all clip, the least clipped)
+        i, j = least_clipped(clips[chain]), least_clipped(clips[b])
+        add(f"{b}{j}", b, j, chain, i)                  # the one link between the bands
+        for k in range(j - 1, -1, -1):
+            add(f"{b}{k}", b, k, b, k + 1)
+        for k in range(j + 1, use[b]):
+            add(f"{b}{k}", b, k, b, k - 1)
+    return jobs, aligned
+
+
+def register_script(work: Path, jobs, relax: bool) -> str:
     lines = [
         "# Generated by astro-hdr: align each exposure set onto the next longer one, already",
-        "# aligned onto the longest, so the result is in the longest set's frame",
+        "# aligned onto the longest (OIII in its own chain, joined to the Ha one where",
+        "# neither is saturated), so everything ends up in the longest set's frame",
         "requires 1.4.0",
         "setext fit",
         "set32bits",
     ]
     if relax:
         lines.append("setfindstar -relax=on")
-    for k in range(1, nsets):
-        lines += [f"cd {work / str(k)}", "setref hdr 1", "register hdr -transf=similarity"]
+    for job in jobs:
+        lines += [f"cd {work / job['name']}", "setref hdr 1", "register hdr -transf=similarity"]
     if relax:
         # Siril remembers star detection settings between runs: restore the defaults
         lines.append("setfindstar reset")
     return "\n".join(lines) + "\n"
 
 
-def link_pairs(work: Path, sets):
-    """work/<k>/hdr_00001.fit -> aligned stack k-1, hdr_00002.fit -> stack k."""
-    for k in range(1, len(sets)):
-        d = work / str(k)
+def link_jobs(work: Path, jobs):
+    for job in jobs:
+        d = work / job["name"]
         d.mkdir(parents=True)
-        ref = sets[0][1] if k == 1 else work / str(k - 1) / "r_hdr_00002.fit"
-        (d / "hdr_00001.fit").symlink_to(ref)        # resolves once pair k-1 has run
-        (d / "hdr_00002.fit").symlink_to(sets[k][1])
+        (d / "hdr_00001.fit").symlink_to(job["ref"])   # an earlier job's output resolves once it has run
+        (d / "hdr_00002.fit").symlink_to(job["stack"])
 
 
 def run_siril(script: str, work: Path, logs: Path):
@@ -214,6 +316,39 @@ def saturation(img: np.ndarray, valid: np.ndarray) -> np.ndarray:
     return np.array([np.percentile(ch[valid], 99.99) for ch in img], dtype=np.float64)
 
 
+def clipped_fraction(img: np.ndarray, valid: np.ndarray) -> float:
+    """Fraction of valid pixels at the stack's saturation level, in its most saturated
+    channel: either at its top level (within 2% of its 99.999th percentile), where
+    clipped stars and cores form a plateau in uncalibrated stacks, or above CLIP_LEVEL
+    of full scale, where they land once divided by a flat (no plateau then: the clip
+    level follows the flat). A stack that doesn't saturate has only its very brightest
+    peaks at its top level, just over 0.001% of the pixels, and none near full scale."""
+    n = valid.sum()
+    top = max(float((ch[valid] >= 0.98 * np.percentile(ch[valid], 99.999)).sum()) / n for ch in img)
+    high = max(float((ch[valid] >= CLIP_LEVEL).sum()) / n for ch in img)
+    return max(top, high)
+
+
+def bend_level(prev: np.ndarray, cur: np.ndarray, a: float, b: float, m: np.ndarray, sat0: float):
+    """The level (in prev's units) where the longer stack prev stops following the
+    shorter one: the lowest brightness at which prev falls BEND below its prediction
+    from cur, (cur - b) / a. In a flat-fielded stack clipping starts there, in the
+    brightest part of the flat, well below the 99.99th percentile. None if prev never
+    falls behind."""
+    pred = (cur - b) / a
+    sel = m & (pred > 0.3 * sat0)
+    if sel.sum() < 500:
+        return None
+    p, r = pred[sel], prev[sel] / pred[sel]
+    edges = np.geomspace(0.3 * sat0, float(p.max()), 40)
+    idx = np.digitize(p, edges)
+    for i in range(1, len(edges)):
+        s = idx == i
+        if s.sum() >= 30 and np.median(r[s]) < BEND:
+            return float(edges[i - 1])
+    return None
+
+
 def smoothstep(x):
     x = np.clip(x, 0.0, 1.0)
     return x * x * (3.0 - 2.0 * x)
@@ -236,8 +371,8 @@ def fit_line(x: np.ndarray, y: np.ndarray, rng):
 
 
 def blend(sets, imgs, lo, hi, want_map):
-    """Blend registered stacks (longest first). Returns the HDR image in the longest
-    stack's units, the blend map (or None) and a report per step."""
+    """Blend registered stacks (longest first; only the sets used). Returns the HDR
+    image in the longest stack's units, the blend map (or None) and a report per step."""
     rng = np.random.default_rng(0)
     result = imgs[0].copy()
     bmap = np.zeros(result.shape[1:], np.float32) if want_map else None
@@ -247,10 +382,25 @@ def blend(sets, imgs, lo, hi, want_map):
         prev, cur = imgs[k - 1], imgs[k]
         valid_prev = np.any(prev != 0, axis=0)
         valid_cur = np.any(cur != 0, axis=0)
-        sat = saturation(prev, valid_prev).astype(np.float32)
+        nominal = sets[k][0] / sets[k - 1][0]
+        both = valid_prev & valid_cur
+        # saturation level: the 99.99th percentile, or lower where prev stops following
+        # cur (flat-fielded clipping); from a first fit over the clearly linear range
+        sat0 = saturation(prev, valid_prev)
+        sat = sat0.copy()
+        frac0 = prev / sat0.astype(np.float32)[:, None, None]
+        lin = both & np.all(frac0 < LINEAR_FIT_MAX, axis=0)
+        for c in range(prev.shape[0]):
+            m0 = lin & (frac0[c] >= FIT_MIN)
+            if m0.sum() >= 2000:
+                a0, b0, _ = fit_line(prev[c][m0], cur[c][m0], rng)
+                if a0 > 0:
+                    bend = bend_level(prev[c], cur[c], a0, b0, both, float(sat0[c]))
+                    if bend is not None and bend < sat[c]:
+                        sat[c] = bend
+        sat = sat.astype(np.float32)
         frac = prev / sat[:, None, None]                 # prev as a fraction of saturation
         unsat = np.all(frac < lo, axis=0)
-        nominal = sets[k][0] / sets[k - 1][0]
         slopes, offsets, notes = [], [], []
         for c in range(prev.shape[0]):
             m = valid_prev & valid_cur & unsat & (frac[c] >= FIT_MIN)
@@ -281,6 +431,7 @@ def blend(sets, imgs, lo, hi, want_map):
             "pair": (sets[k - 1][0], sets[k][0]),
             "slopes": slopes, "nominal": nominal,
             "replaced": float((w < 0.5).mean()), "blended": float(((w > 0) & (w < 1)).mean()),
+            "sat": sat / sat0.astype(np.float32),
             "notes": notes,
         })
     return result, bmap, report
@@ -317,101 +468,157 @@ def main():
     if " " in str(fdir):
         die(f"path contains a space, which Siril scripts can't handle: {fdir}")
 
-    sets = find_sets(hdr)
-    if len(sets) < 2:
-        die(f"need stacks of at least two exposure lengths in {hdr} (found {len(sets)}); "
+    bands, sets = find_sets(hdr)
+    n = len(sets[bands[0]])
+    if n < 2:
+        die(f"need stacks of at least two exposure lengths in {hdr} (found {n}); "
             "run astro-preprocess --hdr on the filter folder")
 
-    headers = [fits.getheader(f) for _, f in sets]
-    total = sum(livetime(f, h) for (_, f), h in zip(sets, headers))
-    final = fdir / f"result_HDR_{total:.0f}s.fit"
+    headers = {b: [fits.getheader(f) for _, f in sets[b]] for b in bands}
 
     print(f"Folder:  {fdir}")
-    for (t, f), h in zip(sets, headers):
-        print(f"  {fmt_s(t):>6}  {f.relative_to(fdir)}  ({livetime(f, h):.0f} s)")
+    for b in bands:
+        for (t, f), h in zip(sets[b], headers[b]):
+            print(f"  {label(b, t):>10}  {f.relative_to(fdir)}  ({livetime(f, h):.0f} s)")
+    if bands != [None]:
+        print("Bands:   Ha and OIII, blended separately, both aligned to the "
+              f"{label(bands[0], sets[bands[0]][0][0])} stack")
     print(f"Ramp:    {args.lo:g}% to {args.hi:g}% of each longer stack's saturation level")
-    print(f"Output:  {final}")
     print()
 
+    # how saturated each stack is (picks the link between Ha and OIII); the stacks are
+    # kept in memory only when they won't be replaced by registered copies
+    raw, clips = {}, {}
+    for b in bands:
+        raw[b], clips[b] = [], []
+        for _, f in sets[b]:
+            im = as_channels(fits.getdata(f))
+            clips[b].append(clipped_fraction(im, np.any(im != 0, axis=0)))
+            if args.no_register:
+                raw[b].append(im)
+    use = {b: sets_used(clips[b]) for b in bands}
+    stopped = {}
+    for b in bands:
+        u = use[b]
+        if u < n:
+            stopped[b] = (f"the {fmt_s(sets[b][u - 1][0])} stack has almost no pixels at its saturation "
+                          f"level ({100 * clips[b][u - 1]:.4f}%), so there's nothing to blend in from "
+                          + ", ".join(fmt_s(t) for t, _ in sets[b][u:]) + " (not registered)")
     work = hdr / "work"
-    script = register_script(work, len(sets), args.relax_stars)
+    jobs, aligned = plan_jobs(bands, sets, work, clips)
+    script = register_script(work, jobs, args.relax_stars)
+    for b in bands:
+        if use[b] < n:
+            print(f"Uses:    {label(b) + ': ' if b else ''}" + " + ".join(fmt_s(t) for t, _ in sets[b][:use[b]])
+                  + f" (the {fmt_s(sets[b][use[b] - 1][0])} stack doesn't saturate)")
     if args.dry_run:
         if not args.no_register:
-            print("--- register.ssf (in work/<k>: hdr_00001.fit = set k-1 aligned, "
-                  "hdr_00002.fit = set k; sets longest first, from 0)")
+            print("--- register.ssf (in work/<job>: hdr_00001.fit = the aligned reference, "
+                  "hdr_00002.fit = the stack to align)")
+            for job in jobs:
+                print(f"#   work/{job['name']}: {label(job['band'], sets[job['band']][job['k']][0])} onto {job['onto']}")
             print(script)
         print("Dry run: nothing written.")
         return
 
     # ---- 1. register
     if args.no_register:
-        files = [f for _, f in sets]
+        files = None
     else:
         if work.exists():
             shutil.rmtree(work)
         work.mkdir(parents=True)
-        link_pairs(work, sets)
+        link_jobs(work, jobs)
         rc, log = run_siril(script, work, hdr / "logs")
-        files = [sets[0][1]] + [work / str(k) / "r_hdr_00002.fit" for k in range(1, len(sets))]
-        for k in range(1, len(sets)):
-            if not files[k].exists():
-                later = [fmt_s(t) for t, _ in sets[k + 1:]]
-                die(f"Siril couldn't align the {fmt_s(sets[k][0])} stack to the {fmt_s(sets[k - 1][0])} one"
-                    + (f" (so {', '.join(later)} weren't tried)" if later else "")
-                    + f"; see {log}. Try --relax-stars.")
+        failed = [j for j in jobs if not aligned[j["band"]][j["k"]].exists()]
+        if failed:
+            j = failed[0]
+            more = f" ({len(failed) - 1} more alignment(s) depended on it or failed too)" if len(failed) > 1 else ""
+            die(f"Siril couldn't align the {label(j['band'], sets[j['band']][j['k']][0])} stack to the "
+                f"{j['onto']} one{more}; see {log}. Try --relax-stars.")
         if rc != 0:
             sys.stderr.write("".join(log.read_text().splitlines(keepends=True)[-20:]))
             die(f"Siril failed; see {log}")
+        files = aligned
 
-    imgs = [as_channels(fits.getdata(f)) for f in files]
-    shape = imgs[0].shape
-    for (t, _), im in zip(sets, imgs):
-        if im.shape != shape:
-            die(f"the {fmt_s(t)} stack is {im.shape}, the {fmt_s(sets[0][0])} one {shape}: not aligned")
+    if files is None:
+        imgs = {b: raw[b][:use[b]] for b in bands}
+    else:
+        imgs = {b: [as_channels(fits.getdata(f)) for f in files[b][:use[b]]] for b in bands}
+    shape = imgs[bands[0]][0].shape[1:]
+    for b in bands:
+        for (t, _), im in zip(sets[b][:use[b]], imgs[b]):
+            if im.shape[1:] != shape:
+                die(f"the {label(b, t)} stack is {im.shape[1:]}, the {label(bands[0], sets[bands[0]][0][0])} "
+                    f"one {shape}: not aligned")
 
-    # ---- 2-3. match and blend
-    print("Blending:")
-    result, bmap, report = blend(sets, imgs, lo, hi, args.map)
-    for r in report:
-        a, b = r["pair"]
-        meas = ", ".join(f"{s:.4f}" for s in r["slopes"])
-        print(f"  {fmt_s(a):>6} -> {fmt_s(b):<6} ratio {meas} (exposures {r['nominal']:.4f}); "
-              f"{100 * r['replaced']:.2f}% of pixels from {fmt_s(b)}, {100 * r['blended']:.2f}% on the ramp")
-        for n in r["notes"]:
-            warn(n)
+    # ---- 2-4. match, blend and save each band
+    outputs = []
+    for b in bands:
+        tag = f"{b}_" if b else ""
+        print(f"Blending{' ' + b if b else ''}:")
+        used = use[b]
+        result, bmap, report = blend(sets[b][:used], imgs[b], lo, hi, args.map)
+        for r in report:
+            a, c = r["pair"]
+            meas = ", ".join(f"{s:.4f}" for s in r["slopes"])
+            print(f"  {fmt_s(a):>6} -> {fmt_s(c):<6} ratio {meas} (exposures {r['nominal']:.4f}); "
+                  f"{100 * r['replaced']:.2f}% of pixels from {fmt_s(c)}, {100 * r['blended']:.2f}% on the ramp")
+            if np.any(r["sat"] < 0.98):
+                print(f"         saturation found at " + ", ".join(f"{100 * v:.0f}%" for v in r["sat"])
+                      + f" of the {fmt_s(a)} stack's 99.99th percentile (clipping divided by the flat)")
+            for note in r["notes"]:
+                warn(note)
+        if b in stopped:
+            if used == 1:
+                print(f"  {b + ' kept' if b else 'Kept'} unblended: {stopped[b]}.")
+            else:
+                print(f"  Stopped after {fmt_s(sets[b][used - 1][0])}: {stopped[b]}.")
 
-    # ---- 4. save, brightest pixel = 100%
-    valid = np.any(imgs[0] != 0, axis=0)
-    peak = float(result[:, valid].max())
-    if peak <= 0:
-        die("the blended image is empty")
-    result = np.clip(result / peak, 0.0, 1.0).astype(np.float32)
-    if result.shape[0] == 1:
-        result = result[0]
+        valid = np.any(imgs[b][0] != 0, axis=0)
+        peak = float(result[:, valid].max())
+        if peak <= 0:
+            die(f"the blended {b + ' ' if b else ''}image is empty")
+        result = np.clip(result / peak, 0.0, 1.0).astype(np.float32)
+        if result.shape[0] == 1:
+            result = result[0]
 
-    h = headers[0].copy()
-    for key in ("BZERO", "BSCALE", "DATAMIN", "DATAMAX"):
-        h.remove(key, ignore_missing=True, remove_all=True)
-    h["LIVETIME"] = (total, "total exposure of all HDR sets [s]")
-    h["HISTORY"] = "astro-hdr: " + " + ".join(fmt_s(t) for t, _ in sets) + f", ramp {args.lo:g}-{args.hi:g}%"
-    for r in report:
-        a, b = r["pair"]
-        h["HISTORY"] = f"astro-hdr: {fmt_s(b)}/{fmt_s(a)} ratio " + " ".join(f"{s:.5f}" for s in r["slopes"])
-    for old in fdir.glob("result_HDR_*s.fit"):
-        old.unlink()
-    fits.PrimaryHDU(result, h).writeto(final, overwrite=True)
-    if bmap is not None:
-        fits.PrimaryHDU(bmap.astype(np.float32)).writeto(hdr / "blend_map.fit", overwrite=True)
+        used_sets = sets[b][:used]
+        total = sum(livetime(f, h) for (_, f), h in zip(used_sets, headers[b][:used]))
+        final = fdir / f"result_HDR_{tag}{total:.0f}s.fit"
+        h = headers[b][0].copy()
+        for key in ("BZERO", "BSCALE", "DATAMIN", "DATAMAX"):
+            h.remove(key, ignore_missing=True, remove_all=True)
+        h["LIVETIME"] = (total, "total exposure of the HDR sets used [s]")
+        h["HISTORY"] = "astro-hdr: " + " + ".join(fmt_s(t) for t, _ in used_sets) + f", ramp {args.lo:g}-{args.hi:g}%"
+        if used == 1:
+            h["HISTORY"] = "astro-hdr: kept unblended (longest stack doesn't saturate)"
+        for r in report:
+            a, c = r["pair"]
+            h["HISTORY"] = f"astro-hdr: {fmt_s(c)}/{fmt_s(a)} ratio " + " ".join(f"{s:.5f}" for s in r["slopes"])
+        for old in fdir.glob(f"result_HDR_{tag}*s.fit"):
+            if re.fullmatch(rf"result_HDR_{tag}[0-9]+s\.fit", old.name):
+                old.unlink()
+        fits.PrimaryHDU(result, h).writeto(final, overwrite=True)
+        outputs.append((b, final))
+        mapfile = hdr / (f"blend_map_{b}.fit" if b else "blend_map.fit")
+        mapfile.unlink(missing_ok=True)                  # no stale map for an unblended band
+        if bmap is not None and used > 1:
+            fits.PrimaryHDU(bmap.astype(np.float32)).writeto(mapfile, overwrite=True)
+            outputs.append(("map", mapfile))
+        print()
+
     if not args.keep and work.exists():
         shutil.rmtree(work)
 
-    print()
-    print(f"HDR:   {final}")
-    if bmap is not None:
-        print(f"Map:   {hdr / 'blend_map.fit'}")
+    for kind, f in outputs:
+        print(f"{'Map:' if kind == 'map' else 'HDR:':6} {f}")
     home = str(Path.home())
     shown = str(fdir).replace(home, "~", 1) if str(fdir).startswith(home) else str(fdir)
-    print(f"Next:  astro-linear {shown}")
+    if bands == [None]:
+        print(f"Next:  astro-linear {shown}")
+    else:
+        print(f"Next:  astro-hoo {str(fdir.parent).replace(home, '~', 1)}   (uses result_HDR_Ha/OIII)")
 
 
 if __name__ == "__main__":

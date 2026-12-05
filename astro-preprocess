@@ -73,7 +73,12 @@
 # (e.g. hdr/60s, hdr/10s, hdr/2s, hdr/0.5s), each with darks of its own exposure. These
 # stacks keep their linear scale (no output normalization), so astro-hdr can blend them
 # by their real brightness ratio. --exposure stacks one set only, e.g. to restack the
-# shortest set keeping only its sharpest frames: --exposure 0.5s --best 30.
+# shortest set keeping only its sharpest frames: --exposure 0.5s --best 30. In the
+# dualband folder each exposure set is calibrated as CFA, split into Ha and OIII and
+# stacked per band, as usual for dual-band data:
+#   <target>-processed/dualband/hdr/<exposure>/result_Ha_<seconds>s.fit
+#   <target>-processed/dualband/hdr/<exposure>/result_OIII_<seconds>s.fit
+# (with --relaxed, plus their fullstack_Ha/OIII), and astro-hdr blends each band.
 #
 # Siril is run headless via siril-cli; the org.siril.Siril flatpak is used if
 # siril-cli is not on PATH. Set SIRIL_CLI to override, e.g. SIRIL_CLI="siril-cli".
@@ -98,7 +103,8 @@
 #       --best PCT       stack only the sharpest PCT percent of frames (by FWHM), for
 #                        lucky-imaging sets such as 0.5 s subs of a bright core
 #       --hdr            stack each exposure length on its own, into
-#                        <filter>/hdr/<exposure> (for astro-hdr); not with dualband
+#                        <filter>/hdr/<exposure> (for astro-hdr); in the dualband
+#                        folder, Ha and OIII for each exposure
 #       --exposure EXP   stack only the lights at this exposure (as in the ASIAIR file
 #                        names: 0.5s, 60s), into <filter>/hdr/<exposure> unless -o
 #       --relaxed        register trailed frames too (relaxed star detection, shift/
@@ -129,6 +135,7 @@
 #   astro-preprocess --lights-only --planet ~/Astro/Saturn-moons/none
 #   astro-preprocess --hdr ~/Astro/M42/broadband        (one stack per exposure)
 #   astro-preprocess --exposure 0.5s --best 30 ~/Astro/M42/broadband
+#   astro-preprocess --hdr ~/Astro/M42/dualband         (Ha and OIII per exposure)
 #   astro-preprocess -p ~/Astro/M33/none 2026-11-13
 #   astro-preprocess -n ~/Astro/M33
 #   cd ~/Astro/M33/none && astro-preprocess 2026-11-13
@@ -280,8 +287,6 @@ if [[ "$(basename "$target")" == dualband ]]; then
   [[ $lights_only -eq 0 && $separate -eq 0 ]] \
     || die "the dualband folder is stacked as Ha and OIII, which can't be combined with --lights-only, --separate or --planet"
   narrowband=1
-  [[ $hdr -eq 0 && -z "$exposure" ]] \
-    || die "the dualband folder is stacked as Ha and OIII, which can't be combined with --hdr or --exposure"
 fi
 # one exposure set of an HDR target: <filter>/hdr/<exposure>
 if [[ -n "$exposure" && $out_given -eq 0 ]]; then
@@ -408,7 +413,13 @@ if [[ $hdr -eq 1 ]]; then
   echo
   [[ ${#failed[@]} -eq 0 ]] || die "failed for: ${failed[*]}"
   echo "All exposure sets done: ${tags[*]}"
-  [[ $dry_run -eq 1 ]] || echo "Next: astro-hdr $(echo "$out" | sed "s|^$HOME|~|")  (blends the sets into one linear image)"
+  if [[ $dry_run -eq 0 ]]; then
+    if [[ "$(basename "$target")" == dualband ]]; then
+      echo "Next: astro-hdr $(echo "$out" | sed "s|^$HOME|~|")  (blends the sets of each of Ha and OIII), then astro-hoo"
+    else
+      echo "Next: astro-hdr $(echo "$out" | sed "s|^$HOME|~|")  (blends the sets into one linear image)"
+    fi
+  fi
   exit 0
 fi
 
@@ -916,7 +927,11 @@ elif [[ $narrowband -eq 1 ]]; then
   fi
   finish_stack "$stackdir/result_Ha.fit" "result_Ha_" "$ref_exptime"
   finish_stack "$stackdir/result_OIII.fit" "result_OIII_" "$ref_exptime"
-  echo "Next: astro-hoo $(dirname "$out" | sed "s|^$HOME|~|")  (combines Ha and OIII, aligned to the broadband stack)"
+  if [[ -z "$exposure" ]]; then
+    echo "Next: astro-hoo $(dirname "$out" | sed "s|^$HOME|~|")  (combines Ha and OIII, aligned to the broadband stack)"
+  elif [[ -z "${ASTRO_HDR_RUN:-}" && $out_given -eq 0 ]]; then
+    echo "Next: astro-hdr $(dirname "$(dirname "$out")" | sed "s|^$HOME|~|")  (once every exposure set is stacked), then astro-hoo"
+  fi
 else
   if [[ $relaxed -eq 1 ]]; then
     echo "Frames: $total_lights calibrated, $(stack_count "$stackdir/result_full.fit") aligned (full stack), $(stack_count "$stackdir/result.fit") with round stars (strict stack)"

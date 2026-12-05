@@ -13,6 +13,10 @@
 #   ~/Astro/IC1805-processed/dualband/fullstack_OIII_<s>s.fit  astro-preprocess --relaxed
 #   ~/Astro/IC1805-processed/broadband/result_<s>s.fit         the stars
 #
+# HDR stacks from astro-hdr (dualband/result_HDR_Ha_<s>s.fit and result_HDR_OIII_<s>s.fit)
+# are used instead of result_Ha/OIII when they're newer; the output is then named
+# result_HDR_<seconds>s.fit, and full stacks aren't used (they aren't HDR).
+#
 # Ha and OIII are registered onto the star stack's green channel, so the HOO image
 # has the star stack's exact frame: after astro-linear has run on both with the
 # same crop, the HOO starless image and the star stack's star mask line up for Star
@@ -28,6 +32,7 @@
 #
 # Output goes to <target>-processed/HOO:
 #   result_<seconds>s.fit     linear HOO, named after the Ha stack's total exposure
+#                             (result_HDR_<seconds>s.fit from HDR stacks)
 #   Ha.fit, OIII.fit          the aligned linear channels (OIII before matching)
 #   fullstack_<seconds>s.fit  linear HOO from the full stacks (--relaxed only)
 #   Ha_full.fit, OIII_full.fit  their aligned channels
@@ -118,6 +123,16 @@ nbdir="$proc/$nb_name"
 [[ -d "$nbdir" ]] || die "$nbdir not found (run astro-preprocess on the target's dualband folder first)"
 ha="$(newest "$nbdir"/result_Ha_*.fit)"
 oiii="$(newest "$nbdir"/result_OIII_*.fit)"
+# HDR stacks from astro-hdr win when they're newer than the ordinary ones
+hdr_tag=""
+ha_hdr="$(newest "$nbdir"/result_HDR_Ha_*.fit)"
+if [[ -n "$ha_hdr" ]] && { [[ -z "$ha" ]] || [[ "$ha_hdr" -nt "$ha" ]]; }; then
+  oiii_hdr="$(newest "$nbdir"/result_HDR_OIII_*.fit)"
+  [[ -n "$oiii_hdr" ]] || die "$(basename "$ha_hdr") has no result_HDR_OIII_*.fit beside it (rerun astro-hdr on $nbdir)"
+  ha="$ha_hdr"; oiii="$oiii_hdr"; hdr_tag="HDR_"
+elif [[ -n "$ha_hdr" ]]; then
+  echo "  (ignoring $(basename "$ha_hdr"): $(basename "$ha") is newer)" >&2
+fi
 [[ -n "$ha" ]] || die "no result_Ha_*.fit in $nbdir (run astro-preprocess on the target's dualband folder)"
 [[ -n "$oiii" ]] || die "no result_OIII_*.fit in $nbdir"
 dt=$(( $(stat -c %Y "$ha") - $(stat -c %Y "$oiii") )); dt=${dt#-}
@@ -126,7 +141,9 @@ dt=$(( $(stat -c %Y "$ha") - $(stat -c %Y "$oiii") )); dt=${dt#-}
 # full stacks (astro-preprocess --relaxed), used only if both were made in the Ha stack's run
 same_run() { local d; d=$(( $(stat -c %Y "$1") - $(stat -c %Y "$ha") )); d=${d#-}; [[ $d -le 3600 ]]; }
 ha_full=""; oiii_full=""
-if [[ $use_full -eq 1 ]]; then
+if [[ $use_full -eq 1 && -n "$hdr_tag" ]] && compgen -G "$nbdir/fullstack_*.fit" >/dev/null; then
+  echo "  (not using the full stacks in $nbdir with HDR stacks: they aren't HDR)" >&2
+elif [[ $use_full -eq 1 ]]; then
   ha_full="$(newest "$nbdir"/fullstack_Ha_*.fit)"
   oiii_full="$(newest "$nbdir"/fullstack_OIII_*.fit)"
   if [[ -n "$ha_full" && -n "$oiii_full" ]] && same_run "$ha_full" && same_run "$oiii_full"; then
@@ -183,7 +200,7 @@ if [[ -n "$bb" ]]; then
 else
   echo "Stars:   none; OIII is aligned to Ha"
 fi
-echo "Output:  $out/result_${live}s.fit"
+echo "Output:  $out/result_${hdr_tag}${live}s.fit"
 [[ -z "$ha_full" ]] || echo "         $out/fullstack_${live_full}s.fit"
 echo
 
@@ -303,7 +320,7 @@ expect=(hoo Ha_aligned OIII_aligned)
 for f in "${expect[@]}"; do
   [[ -f "$work/$f.fit" ]] || die "Siril finished but $f.fit is missing; see $out/logs"
 done
-final="$out/result_${live}s.fit"
+final="$out/result_${hdr_tag}${live}s.fit"
 # old outputs go, so astro-linear can't pair a new result_ with an old fullstack_
 rm -f "$out"/result_*.fit "$out"/fullstack_*.fit "$out/Ha_full.fit" "$out/OIII_full.fit"
 mv -f "$work/hoo.fit" "$final"
