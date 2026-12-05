@@ -66,6 +66,15 @@
 # are then aligned on the planet's centroid by planet-align (next to this script)
 # instead of by Siril's star alignment.
 #
+# HDR sets: a target too bright for one exposure (e.g. M42's core) is shot at several
+# exposure lengths, mixed in the same session folders. Normally only the most common
+# exposure is stacked. --hdr stacks each exposure on its own, across all sessions, into
+#   <target>-processed/<filter>/hdr/<exposure>/result_<seconds>s.fit
+# (e.g. hdr/60s, hdr/10s, hdr/2s, hdr/0.5s), each with darks of its own exposure. These
+# stacks keep their linear scale (no output normalization), so astro-hdr can blend them
+# by their real brightness ratio. --exposure stacks one set only, e.g. to restack the
+# shortest set keeping only its sharpest frames: --exposure 0.5s --best 30.
+#
 # Siril is run headless via siril-cli; the org.siril.Siril flatpak is used if
 # siril-cli is not on PATH. Set SIRIL_CLI to override, e.g. SIRIL_CLI="siril-cli".
 #
@@ -86,6 +95,12 @@
 #                        worse than average in roundness or FWHM, i.e. trailed or soft)
 #       --no-weight      weight every frame equally (default weights by background
 #                        noise, so moonlit or hazy subs count for less)
+#       --best PCT       stack only the sharpest PCT percent of frames (by FWHM), for
+#                        lucky-imaging sets such as 0.5 s subs of a bright core
+#       --hdr            stack each exposure length on its own, into
+#                        <filter>/hdr/<exposure> (for astro-hdr); not with dualband
+#       --exposure EXP   stack only the lights at this exposure (as in the ASIAIR file
+#                        names: 0.5s, 60s), into <filter>/hdr/<exposure> unless -o
 #       --relaxed        register trailed frames too (relaxed star detection, shift/
 #                        rotation/scale fit) and write two stacks: result_<s>s.fit
 #                        from the round-star frames only, as usual, and
@@ -112,6 +127,8 @@
 #   astro-preprocess ~/Astro/IC1805/dualband 2026-11-20   (Ha and OIII stacks)
 #   astro-preprocess --relaxed ~/Astro/IC1805/dualband    (plus full Ha and OIII stacks)
 #   astro-preprocess --lights-only --planet ~/Astro/Saturn-moons/none
+#   astro-preprocess --hdr ~/Astro/M42/broadband        (one stack per exposure)
+#   astro-preprocess --exposure 0.5s --best 30 ~/Astro/M42/broadband
 #   astro-preprocess -p ~/Astro/M33/none 2026-11-13
 #   astro-preprocess -n ~/Astro/M33
 #   cd ~/Astro/M33/none && astro-preprocess 2026-11-13
@@ -137,6 +154,10 @@ planet=0
 temp_tol=2
 clean=0
 ignore_space=0
+best=""
+hdr=0
+exposure=""    # seconds, set by --exposure
+out_given=0
 target=""
 sessions_wanted=()
 passthru=()   # options to hand on when a multi-filter target runs once per filter
@@ -149,13 +170,16 @@ warnings=0
 while [[ $# -gt 0 ]]; do
   # options that apply per filter are remembered for a multi-filter target
   case "$1" in
-    -c|--calib|--temp-tol)        passthru+=("$1" "$2") ;;
+    -c|--calib|--temp-tol|--best|--exposure) passthru+=("$1" "$2") ;;
     -o|--out-dir|--out|-h|--help) ;;
     -*)                           passthru+=("$1") ;;
   esac
   case "$1" in
     -c|--calib)        calib="$2"; shift 2 ;;
-    -o|--out-dir|--out) out="$2"; shift 2 ;;
+    -o|--out-dir|--out) out="$2"; out_given=1; shift 2 ;;
+    --best)            best="$2"; shift 2 ;;
+    --hdr)             hdr=1; shift ;;
+    --exposure)        exposure="$2"; shift 2 ;;
     --copy)            copy=1; shift ;;
     -p|--prepare-only) prepare_only=1; shift ;;
     -n|--dry-run)      dry_run=1; shift ;;
@@ -179,6 +203,24 @@ done
 
 [[ $planet -eq 0 || $seqsubsky != 1 ]] || die "--seqsubsky can't be used with --planet (planet frames aren't star-registered)"
 [[ $planet -eq 0 || $relaxed -eq 0 ]] || die "--relaxed can't be used with --planet (planet frames aren't star-registered)"
+[[ $hdr -eq 0 || -z "$exposure" ]] || die "--hdr and --exposure can't be used together (--hdr runs every exposure)"
+[[ $hdr -eq 0 || $planet -eq 0 ]] || die "--hdr can't be used with --planet"
+[[ -z "$best" ]] || { [[ "$best" =~ ^[0-9]+$ ]] && (( best >= 1 && best <= 100 )); } \
+  || die "--best must be a whole percentage from 1 to 100"
+[[ $planet -eq 0 || -z "$best" ]] || die "--best can't be used with --planet (planet frames aren't star-registered)"
+
+# exposure seconds from a token: "60.0s" -> 60.0, "500ms" -> 0.5, "0.5" -> 0.5
+exp_secs() {
+  local t="${1%s}"
+  if [[ "$t" == *m ]]; then awk -v v="${t%m}" 'BEGIN { print v / 1000 }'; else echo "$t"; fi
+}
+# folder name for an exposure in seconds: 60.0 -> 60s, 0.5 -> 0.5s
+exp_tag() { awk -v v="$1" 'BEGIN { printf "%gs", v }'; }
+if [[ -n "$exposure" ]]; then
+  [[ "$exposure" =~ ^([0-9]+\.?[0-9]*|\.[0-9]+)(m?s)?$ ]] || die "--exposure must be a length such as 0.5s, 60s or 500ms"
+  exposure="$(exp_secs "$exposure")"
+  awk -v v="$exposure" 'BEGIN { exit !(v > 0) }' || die "--exposure must be more than zero"
+fi
 
 # A first argument that is a session folder name (or a session path) rather than a
 # target folder means "use the current folder as the target".
@@ -238,6 +280,13 @@ if [[ "$(basename "$target")" == dualband ]]; then
   [[ $lights_only -eq 0 && $separate -eq 0 ]] \
     || die "the dualband folder is stacked as Ha and OIII, which can't be combined with --lights-only, --separate or --planet"
   narrowband=1
+  [[ $hdr -eq 0 && -z "$exposure" ]] \
+    || die "the dualband folder is stacked as Ha and OIII, which can't be combined with --hdr or --exposure"
+fi
+# one exposure set of an HDR target: <filter>/hdr/<exposure>
+if [[ -n "$exposure" && $out_given -eq 0 ]]; then
+  out="$out/hdr/$(exp_tag "$exposure")"
+  [[ $dry_run -eq 1 ]] || mkdir -p "$(dirname "$out")"
 fi
 
 has_sessions "$target" || die "no session folders (with a Light folder) in $target"
@@ -288,6 +337,19 @@ pick_dominant() {
   echo "$best"
 }
 
+# pick_exposure DIR PREFIX SECONDS: prints the most common exposure token among
+# PREFIX_*.fit whose exposure is SECONDS
+pick_exposure() {
+  local -A count=()
+  local f t best="" n=0
+  for f in "$1"/"$2"_*.fit; do
+    t="$(exp_token "$f")"; [[ "$t" != "?" ]] && same_num "$(exp_secs "$t")" "$3" || continue
+    count[$t]=$(( ${count[$t]:-0} + 1 ))
+  done
+  for t in "${!count[@]}"; do (( count[$t] > n )) && { n=${count[$t]}; best="$t"; }; done
+  echo "$best"
+}
+
 # find_calib TYPE EXPTIME GAIN OFFSET BIN TEMP: best library folder for this frame type
 # (Dark or Bias). For darks the exposure must match; ties go to the nearest temperature.
 find_calib() {
@@ -321,6 +383,49 @@ for d in "$target"/*/; do
 done
 [[ ${#sessions[@]} -gt 0 ]] || die "no session folders with a Light folder found under $target"
 
+# --hdr: one run per exposure length found in the sessions' lights, longest first
+if [[ $hdr -eq 1 ]]; then
+  declare -A set_secs=()
+  for s in "${sessions[@]}"; do
+    for f in "$s/Light"/Light_*.fit; do
+      t="$(exp_token "$f")"; [[ "$t" != "?" ]] || continue
+      v="$(exp_secs "$t")"; set_secs[$(exp_tag "$v")]="$v"
+    done
+  done
+  [[ ${#set_secs[@]} -gt 0 ]] || die "no lights with an exposure in their file name under $target"
+  mapfile -t tags < <(for k in "${!set_secs[@]}"; do echo "${set_secs[$k]} $k"; done | sort -g -r | cut -d' ' -f2)
+  echo "HDR sets:     ${tags[*]} (each stacked separately)"
+  [[ ${#tags[@]} -gt 1 ]] || echo "  (only one exposure length found; astro-hdr needs at least two)"
+  sub=(); for a in "${passthru[@]}"; do [[ "$a" == --hdr ]] || sub+=("$a"); done
+  [[ $out_given -eq 0 || $dry_run -eq 1 ]] || mkdir -p "$out/hdr"
+  failed=()
+  for t in "${tags[@]}"; do
+    echo
+    echo "======== $(basename "$(dirname "$target")") / $(basename "$target") / $t"
+    fout=(); [[ $out_given -eq 0 ]] || fout=(-o "$out/hdr/$t")
+    ASTRO_HDR_RUN=1 bash "$0" "${sub[@]}" --exposure "$t" "${fout[@]}" "$target" "${sessions_wanted[@]}" || failed+=("$t")
+  done
+  echo
+  [[ ${#failed[@]} -eq 0 ]] || die "failed for: ${failed[*]}"
+  echo "All exposure sets done: ${tags[*]}"
+  [[ $dry_run -eq 1 ]] || echo "Next: astro-hdr $(echo "$out" | sed "s|^$HOME|~|")  (blends the sets into one linear image)"
+  exit 0
+fi
+
+# --exposure: only the sessions with lights at that exposure
+if [[ -n "$exposure" ]]; then
+  kept=()
+  for s in "${sessions[@]}"; do
+    n=0
+    for f in "$s/Light"/Light_*.fit; do
+      t="$(exp_token "$f")"; [[ "$t" != "?" ]] && same_num "$(exp_secs "$t")" "$exposure" && n=$((n + 1))
+    done
+    if [[ $n -gt 0 ]]; then kept+=("$s"); else echo "Session $(basename "$s"): no $(exp_tag "$exposure") lights, skipped"; fi
+  done
+  [[ ${#kept[@]} -gt 0 ]] || die "no lights at $(exp_tag "$exposure") under $target"
+  sessions=( "${kept[@]}" )
+fi
+
 # --seqsubsky by default: on when any session was shot with the Moon up
 seqsubsky_why=""
 if [[ $seqsubsky == auto ]]; then
@@ -351,6 +456,8 @@ echo "Calibration:  $calib"
 echo "Output:       $out"
 echo "Sessions:     ${#sessions[@]}"
 [[ $narrowband -eq 0 ]] || echo "Dualband:     Ha and OIII stacked separately"
+[[ -z "$exposure" ]] || echo "Exposure:     $(exp_tag "$exposure") lights only, stacked without output normalization (for astro-hdr)"
+[[ -z "$best" ]] || echo "Selection:    sharpest $best% of frames by FWHM"
 echo "Stacking:     $( [[ $weight -eq 1 ]] && echo "weighted by background noise" || echo "equal weights" )$( [[ $seqsubsky -eq 1 ]] && echo ", per-frame gradient removal$seqsubsky_why" || true )$( [[ $relaxed -eq 1 ]] && echo ", relaxed registration + full stack" || true )"
 echo
 
@@ -367,11 +474,19 @@ for i in "${!sessions[@]}"; do
     [[ -d "$s/Flat" ]] || die "  $name has no Flat folder; every session needs its own flats (or use --lights-only)"
   fi
 
-  lexp="$(pick_dominant "$s/Light" Light)"
+  if [[ -n "$exposure" ]]; then
+    lexp="$(pick_exposure "$s/Light" Light "$exposure")"
+  else
+    lexp="$(pick_dominant "$s/Light" Light)"
+  fi
   fexp=""; [[ $lights_only -eq 1 ]] || fexp="$(pick_dominant "$s/Flat" Flat)"
   lights=(); others=0
   for f in "$s/Light"/Light_*.fit; do [[ "$(exp_token "$f")" == "$lexp" ]] && lights+=("$f") || others=$((others + 1)); done
-  [[ $others -eq 0 ]] || warn "$name: skipping $others light(s) not at the main exposure of $lexp"
+  if [[ -n "$exposure" ]]; then
+    [[ $others -eq 0 ]] || echo "  ($others light(s) at other exposures belong to other sets)"
+  else
+    [[ $others -eq 0 ]] || warn "$name: skipping $others light(s) not at the main exposure of $lexp (several exposure lengths? stack each with --hdr)"
+  fi
   flats=(); fothers=0
   if [[ $lights_only -eq 0 ]]; then
     for f in "$s/Flat"/Flat_*.fit; do [[ "$(exp_token "$f")" == "$fexp" ]] && flats+=("$f") || fothers=$((fothers + 1)); done
@@ -425,6 +540,15 @@ for i in "${!sessions[@]}"; do
   total_lights=$((total_lights + ${#lights[@]}))
 done
 echo
+
+# pixel rejection (rej 3 3) needs enough frames to tell outliers from signal
+if [[ $planet -eq 0 ]]; then
+  kept_frames=$total_lights; [[ -z "$best" ]] || kept_frames=$(( total_lights * best / 100 ))
+  if [[ $kept_frames -lt 20 ]]; then
+    warn "only about $kept_frames frames will be stacked; sigma-clipping rejection works poorly below about 20 (satellites, hot pixels may remain)"
+    echo
+  fi
+fi
 
 # ---------------------------------------------------------------- calibration library
 
@@ -597,6 +721,10 @@ ssf="$out/preprocess.ssf"
   if [[ $lights_only -eq 1 ]]; then pseq="pp_cc_light"; else pseq="pp_light"; fi
   reg_opts="-2pass"
   apply_opts=""; [[ $filter -eq 0 ]] || apply_opts=" -filter-round=3k -filter-wfwhm=3k"
+  # --best: keep the sharpest frames by weighted FWHM instead of only dropping outliers
+  if [[ -n "$best" ]]; then
+    if [[ $filter -eq 1 ]]; then apply_opts=" -filter-round=3k -filter-wfwhm=${best}%"; else apply_opts=" -filter-wfwhm=${best}%"; fi
+  fi
   # --relaxed: keep star detection from rejecting trailed stars, and fit only shift,
   # rotation and scale, which all frames from one telescope need and which tolerates
   # elongated stars far better than the default homography. Every aligned frame is
@@ -606,7 +734,10 @@ ssf="$out/preprocess.ssf"
     filter_opts="${apply_opts# }"
     apply_opts=""
   fi
-  stack_opts="-norm=addscale -output_norm"
+  # -output_norm rescales each stack to 0-1; an exposure set for astro-hdr must keep
+  # its real level so sets of different exposures can be matched
+  stack_opts="-norm=addscale"
+  [[ -n "$exposure" ]] || stack_opts+=" -output_norm"
   [[ $narrowband -eq 1 ]] || stack_opts+=" -rgb_equal"
   [[ $weight -eq 0 ]] || stack_opts+=" -weight=noise"
   register_and_stack() { # register_and_stack SEQ OUTPUT
@@ -795,6 +926,9 @@ else
     finish_stack "$stackdir/result_full.fit" "fullstack_" "$ref_exptime"
   fi
   finish_stack "$stackdir/result.fit" "result_" "$ref_exptime"
+  if [[ -n "$exposure" && -z "${ASTRO_HDR_RUN:-}" && $out_given -eq 0 ]]; then
+    echo "Next: astro-hdr $(dirname "$(dirname "$out")" | sed "s|^$HOME|~|")  (once every exposure set is stacked)"
+  fi
 fi
 
 if [[ $clean -eq 1 ]]; then

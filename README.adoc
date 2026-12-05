@@ -5,7 +5,8 @@
 Command-line helpers for processing astrophotography data with https://siril.org[Siril] and
 https://github.com/Rolf-Hempel/PlanetarySystemStacker[PlanetarySystemStacker] (PSS).
 
-  * deep-sky preprocessing and linear processing, including dual-band (Ha/OIII) HOO
+  * deep-sky preprocessing and linear processing, including dual-band (Ha/OIII) HOO and
+multi-exposure HDR
   * planetary stacking, alignment, cropping, de-haloing, sharpening
   * JPEG export
 
@@ -24,6 +25,7 @@ The scripts assume inputs use the same conventions as https://www.zwoastro.com/p
 |`+planet-dehalo+` |python |Subtract the glow around an overexposed planet
 |`+astro-preprocess+` |bash |Calibrate, register and stack ASIAIR sessions with Siril
 |`+astro-hoo+` |bash |Combine dual-band Ha and OIII stacks into HOO, aligned to the broadband stack
+|`+astro-hdr+` |python |Blend stacks of several exposure lengths into one linear HDR image
 |`+astro-linear+` |bash |Headless linear processing of a stack with Siril
 |`+astro-export+` |bash |Save finished images as JPEG with Siril, optionally enlarged
 |`+astro-measure+` |python |Measure star FWHM, the crop a stack needs, and whether lights were moonlit
@@ -77,7 +79,7 @@ Or install `+python3-numpy+` and `+python3-astropy+` from your distribution's pa
 
 == Workflows
 
-The scripts cover four kinds of session. Each workflow below lists the steps in the order
+The scripts cover these kinds of session. Each workflow below lists the steps in the order
 they're run; steps marked _by hand_ are done in Siril's GUI or an image editor. What the
 deep-sky steps do in depth, and their options, is in <<_deep_sky_processing_notes>>. The paths are
 examples: raw data in `+~/Astro/<target>+`, results in `+~/Astro/<target>-processed+`.
@@ -314,6 +316,58 @@ In Siril, stretch `+IC1805_HOO_starless.fit+`, then add the stars from
 ----
 astro-export ~/Astro/IC1805-processed/HOO/IC1805_HOO_final.fit
 ----
+
+=== HDR: several exposure lengths (bright cores)
+
+For a target whose core is far brighter than its faint outer parts, such as M42: the
+same target shot at several exposure lengths (e.g. 60 s, 10 s, 2 s and 0.5 s subs),
+mixed in the usual session folders, e.g. `+~/Astro/M42/broadband/<night>/Light+`. The
+calibration library needs darks at every one of those exposures.
+
+==== 1. Stack each exposure
+
+[source,sh]
+----
+astro-preprocess -n --hdr ~/Astro/M42/broadband    # check the sets and dark matching first
+astro-preprocess --hdr ~/Astro/M42/broadband
+----
+
+Each exposure length is stacked on its own, across all nights ->
+`+~/Astro/M42-processed/broadband/hdr/<exposure>/result_<seconds>s.fit+`. These stacks keep
+their real linear level (no output normalization), so they can be matched to each other.
+
+The shortest set is for the sharp detail in the core (the Trapezium), so it can be restacked
+from only its sharpest frames:
+
+[source,sh]
+----
+astro-preprocess --exposure 0.5s --best 30 ~/Astro/M42/broadband
+----
+
+==== 2. Blend into HDR
+
+[source,sh]
+----
+astro-hdr --map ~/Astro/M42/broadband
+----
+
+Registers the stacks onto the longest one in a chain, each onto the next longer one
+(stacks far apart in exposure have too few bright stars in common for Siril to match),
+measures the brightness ratio between neighbouring exposures, and replaces pixels nearing
+saturation with the next shorter stack on a smooth ramp -> `+~/Astro/M42-processed/broadband/result_HDR_<seconds>s.fit+`. Check the
+printed ratios against the exposure ratios, and `+hdr/blend_map.fit+` for where each set
+was used.
+
+==== 3. Linear processing, finish and export
+
+[source,sh]
+----
+astro-linear ~/Astro/M42-processed/broadband
+----
+
+As for any deep-sky stack; outputs are named `+M42_broadband_HDR_*+`. The background is much
+darker than in a single stack, so stretch in stages (e.g. Generalised Hyperbolic Stretch)
+rather than with one autostretch.
 
 == Deep-sky processing notes
 
@@ -687,6 +741,15 @@ bright planet dominates the field and there are too few stars to align on: frame
 are then aligned on the planet's centroid by planet-align (next to this script)
 instead of by Siril's star alignment.
 
+HDR sets: a target too bright for one exposure (e.g. M42's core) is shot at several
+exposure lengths, mixed in the same session folders. Normally only the most common
+exposure is stacked. --hdr stacks each exposure on its own, across all sessions, into
+  <target>-processed/<filter>/hdr/<exposure>/result_<seconds>s.fit
+(e.g. hdr/60s, hdr/10s, hdr/2s, hdr/0.5s), each with darks of its own exposure. These
+stacks keep their linear scale (no output normalization), so astro-hdr can blend them
+by their real brightness ratio. --exposure stacks one set only, e.g. to restack the
+shortest set keeping only its sharpest frames: --exposure 0.5s --best 30.
+
 Siril is run headless via siril-cli; the org.siril.Siril flatpak is used if
 siril-cli is not on PATH. Set SIRIL_CLI to override, e.g. SIRIL_CLI="siril-cli".
 
@@ -707,6 +770,12 @@ Options:
                        worse than average in roundness or FWHM, i.e. trailed or soft)
       --no-weight      weight every frame equally (default weights by background
                        noise, so moonlit or hazy subs count for less)
+      --best PCT       stack only the sharpest PCT percent of frames (by FWHM), for
+                       lucky-imaging sets such as 0.5 s subs of a bright core
+      --hdr            stack each exposure length on its own, into
+                       <filter>/hdr/<exposure> (for astro-hdr); not with dualband
+      --exposure EXP   stack only the lights at this exposure (as in the ASIAIR file
+                       names: 0.5s, 60s), into <filter>/hdr/<exposure> unless -o
       --relaxed        register trailed frames too (relaxed star detection, shift/
                        rotation/scale fit) and write two stacks: result_<s>s.fit
                        from the round-star frames only, as usual, and
@@ -733,6 +802,8 @@ Examples:
   astro-preprocess ~/Astro/IC1805/dualband 2026-11-20   (Ha and OIII stacks)
   astro-preprocess --relaxed ~/Astro/IC1805/dualband    (plus full Ha and OIII stacks)
   astro-preprocess --lights-only --planet ~/Astro/Saturn-moons/none
+  astro-preprocess --hdr ~/Astro/M42/broadband        (one stack per exposure)
+  astro-preprocess --exposure 0.5s --best 30 ~/Astro/M42/broadband
   astro-preprocess -p ~/Astro/M33/none 2026-11-13
   astro-preprocess -n ~/Astro/M33
   cd ~/Astro/M33/none && astro-preprocess 2026-11-13
@@ -801,6 +872,74 @@ Examples:
   astro-hoo --stars none ~/Astro/IC1805-processed
 ----
 
+=== astro-hdr
+
+[source,text]
+----
+astro-hdr: blend stacks of one target shot at several exposure lengths into one linear
+high-dynamic-range image, for targets too bright for a single exposure (e.g. M42).
+
+  astro-hdr [options] [DIR]
+
+The stacks come from astro-preprocess --hdr, one per exposure length:
+  ~/Astro/M42-processed/broadband/hdr/60s/result_<seconds>s.fit
+  ~/Astro/M42-processed/broadband/hdr/10s/result_<seconds>s.fit
+  ~/Astro/M42-processed/broadband/hdr/2s/result_<seconds>s.fit
+  ~/Astro/M42-processed/broadband/hdr/0.5s/result_<seconds>s.fit
+DIR is the filter folder (its -processed folder or its source folder), its hdr folder,
+or a target that has only one hdr folder, and defaults to the current folder.
+
+Steps:
+  1. register  Siril aligns the stacks onto the longest one in a chain: each stack is
+               registered onto the next longer one, already aligned (star
+               registration, shift/rotation/scale), so the two always have similar
+               star brightnesses and the same stars clipped
+  2. match     for each pair of neighbouring exposures, a straight-line fit over the
+               pixels that are well exposed but unsaturated in both gives the
+               brightness ratio and offset between them (checked against the ratio of
+               the exposure times)
+  3. blend     starting from the longest stack, pixels nearing saturation are replaced
+               by the next shorter stack, scaled to match, with a smooth ramp between
+               --lo and --hi percent of the longer stack's saturation level so there's
+               no seam; each channel's own saturation level counts, and a pixel
+               switches as soon as any of its channels nears saturation
+  4. save      the result is scaled so its brightest pixel is 100%, keeping the
+               header (coordinates, focal length) of the longest stack
+
+Output, in the filter folder:
+  result_HDR_<seconds>s.fit   linear HDR image, named after the total exposure of all
+                              sets; astro-linear picks it up as the folder's newest stack
+  hdr/blend_map.fit           with --map: which set each pixel came from (0 = longest,
+                              1 = next, ...; fractions on the ramps)
+Next:
+  astro-linear ~/Astro/M42-processed/broadband     -> M42_broadband_HDR_*
+
+The background of the result is much darker than in a single stack (the brightest
+pixel of the shortest set sets 100%), so stretch it in stages, e.g. with Generalised
+Hyperbolic Stretch, rather than with one autostretch.
+
+Siril is run headless via siril-cli; the org.siril.Siril flatpak is used if siril-cli
+is not on PATH. Set SIRIL_CLI to override, e.g. SIRIL_CLI="siril-cli".
+
+Options:
+      --lo PCT        start of the blend ramp, in percent of the longer stack's
+                      saturation level (default 70)
+      --hi PCT        end of the ramp: from here on the shorter stack is used
+                      (default 90)
+      --relax-stars   relaxed star detection when registering (if the shortest stack
+                      has too few stars to align)
+      --no-register   the stacks are already aligned to each other; skip step 1
+      --map           also write hdr/blend_map.fit
+      --keep          keep the work folder (hdr/work)
+  -n, --dry-run       show the sets and the Siril script, change nothing
+  -h, --help          show this help
+
+Examples:
+  astro-hdr ~/Astro/M42-processed/broadband
+  cd ~/Astro/M42/broadband && astro-hdr --map
+  astro-hdr --lo 60 --hi 85 ~/Astro/M42
+----
+
 === astro-linear
 
 [source,text]
@@ -814,7 +953,8 @@ filter being none, broadband, narrowband or dualband). DIR is the filter folder'
 -processed folder (~/Astro/IC1805-processed/broadband) or its source folder
 (~/Astro/IC1805/broadband), and defaults to the current folder. A target or its
 -processed folder works too when it has only one stack. The newest result_*.fit
-there is used, unless a stack file is given.
+there is used, unless a stack file is given; that includes an HDR image from
+astro-hdr (result_HDR_<seconds>s.fit, outputs named <target>_<filter>_HDR).
 
 Outputs are named <target>_<filter> (IC1805_broadband_*). The folder also sets the
 color calibration:

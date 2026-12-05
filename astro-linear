@@ -9,7 +9,8 @@
 # -processed folder (~/Astro/IC1805-processed/broadband) or its source folder
 # (~/Astro/IC1805/broadband), and defaults to the current folder. A target or its
 # -processed folder works too when it has only one stack. The newest result_*.fit
-# there is used, unless a stack file is given.
+# there is used, unless a stack file is given; that includes an HDR image from
+# astro-hdr (result_HDR_<seconds>s.fit, outputs named <target>_<filter>_HDR).
 #
 # Outputs are named <target>_<filter> (IC1805_broadband_*). The folder also sets the
 # color calibration:
@@ -231,7 +232,9 @@ if [[ -d "$input" ]]; then
     # a target or its -processed folder: use its stack if it has only one
     [[ "$dir" == *-processed ]] || dir="$dir-processed"
     [[ -d "$dir" ]] || die "$dir not found (run astro-preprocess first)"
-    fdirs=(); for d in "$dir"/*/; do compgen -G "${d}result_[0-9]*s.fit" >/dev/null && fdirs+=("${d%/}"); done
+    fdirs=(); for d in "$dir"/*/; do
+      { compgen -G "${d}result_[0-9]*s.fit" || compgen -G "${d}result_HDR_*s.fit"; } >/dev/null && fdirs+=("${d%/}")
+    done
     if [[ ${#fdirs[@]} -eq 1 ]]; then
       dir="${fdirs[0]}"
     elif [[ ${#fdirs[@]} -gt 1 ]]; then

@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""
+astro-hdr: blend stacks of one target shot at several exposure lengths into one linear
+high-dynamic-range image, for targets too bright for a single exposure (e.g. M42).
+
+  astro-hdr [options] [DIR]
+
+The stacks come from astro-preprocess --hdr, one per exposure length:
+  ~/Astro/M42-processed/broadband/hdr/60s/result_<seconds>s.fit
+  ~/Astro/M42-processed/broadband/hdr/10s/result_<seconds>s.fit
+  ~/Astro/M42-processed/broadband/hdr/2s/result_<seconds>s.fit
+  ~/Astro/M42-processed/broadband/hdr/0.5s/result_<seconds>s.fit
+DIR is the filter folder (its -processed folder or its source folder), its hdr folder,
+or a target that has only one hdr folder, and defaults to the current folder.
+
+Steps:
+  1. register  Siril aligns the stacks onto the longest one in a chain: each stack is
+               registered onto the next longer one, already aligned (star
+               registration, shift/rotation/scale), so the two always have similar
+               star brightnesses and the same stars clipped
+  2. match     for each pair of neighbouring exposures, a straight-line fit over the
+               pixels that are well exposed but unsaturated in both gives the
+               brightness ratio and offset between them (checked against the ratio of
+               the exposure times)
+  3. blend     starting from the longest stack, pixels nearing saturation are replaced
+               by the next shorter stack, scaled to match, with a smooth ramp between
+               --lo and --hi percent of the longer stack's saturation level so there's
+               no seam; each channel's own saturation level counts, and a pixel
+               switches as soon as any of its channels nears saturation
+  4. save      the result is scaled so its brightest pixel is 100%, keeping the
+               header (coordinates, focal length) of the longest stack
+
+Output, in the filter folder:
+  result_HDR_<seconds>s.fit   linear HDR image, named after the total exposure of all
+                              sets; astro-linear picks it up as the folder's newest stack
+  hdr/blend_map.fit           with --map: which set each pixel came from (0 = longest,
+                              1 = next, ...; fractions on the ramps)
+Next:
+  astro-linear ~/Astro/M42-processed/broadband     -> M42_broadband_HDR_*
+
+The background of the result is much darker than in a single stack (the brightest
+pixel of the shortest set sets 100%), so stretch it in stages, e.g. with Generalised
+Hyperbolic Stretch, rather than with one autostretch.
+
+Siril is run headless via siril-cli; the org.siril.Siril flatpak is used if siril-cli
+is not on PATH. Set SIRIL_CLI to override, e.g. SIRIL_CLI="siril-cli".
+
+Options:
+      --lo PCT        start of the blend ramp, in percent of the longer stack's
+                      saturation level (default 70)
+      --hi PCT        end of the ramp: from here on the shorter stack is used
+                      (default 90)
+      --relax-stars   relaxed star detection when registering (if the shortest stack
+                      has too few stars to align)
+      --no-register   the stacks are already aligned to each other; skip step 1
+      --map           also write hdr/blend_map.fit
+      --keep          keep the work folder (hdr/work)
+  -n, --dry-run       show the sets and the Siril script, change nothing
+  -h, --help          show this help
+
+Examples:
+  astro-hdr ~/Astro/M42-processed/broadband
+  cd ~/Astro/M42/broadband && astro-hdr --map
+  astro-hdr --lo 60 --hi 85 ~/Astro/M42
+"""
+
+import argparse
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+from astropy.io import fits
+
+FILTERS = ("none", "broadband", "narrowband", "dualband")
+FIT_MIN = 0.05        # fit only pixels above this fraction of saturation (clear of the noise)
+RATIO_TOLERANCE = 1.33
+
+
+def die(msg):
+    sys.exit(f"error: {msg}")
+
+
+def warn(msg):
+    print(f"  WARNING: {msg}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------- locate the stacks
+
+def find_filter_dir(d: Path) -> Path:
+    """The filter folder in <target>-processed holding the hdr folder."""
+    if d.name == "hdr":
+        return d.parent
+    if d.parent.name == "hdr":                          # one exposure set's folder
+        return d.parent.parent
+    if (d / "hdr").is_dir():
+        return d
+    if d.name in FILTERS and not d.parent.name.endswith("-processed"):
+        p = d.parent.with_name(d.parent.name + "-processed") / d.name   # a source filter folder
+        if (p / "hdr").is_dir():
+            return p
+        die(f"{p}/hdr not found (run astro-preprocess --hdr {d} first)")
+    proc = d if d.name.endswith("-processed") else d.with_name(d.name + "-processed")
+    found = sorted(p.parent for p in proc.glob("*/hdr") if p.is_dir())
+    if len(found) == 1:
+        return found[0]
+    if len(found) > 1:
+        die(f"{proc} has more than one hdr folder; give one of: " + ", ".join(str(f) for f in found))
+    die(f"no hdr folder found for {d} (run astro-preprocess --hdr first)")
+
+
+def exposure_of(folder: Path):
+    m = re.fullmatch(r"([0-9]*\.?[0-9]+)s", folder.name)
+    return float(m.group(1)) if m else None
+
+
+def find_sets(hdr: Path):
+    """[(seconds, stack)] for every exposure folder with a stack, longest first."""
+    sets = []
+    for d in sorted(hdr.iterdir()):
+        if not d.is_dir() or d.name in ("work", "logs"):
+            continue
+        t = exposure_of(d)
+        stacks = [f for f in d.glob("result_*s.fit") if re.fullmatch(r"result_[0-9]+s\.fit", f.name)]
+        if t is None or not stacks:
+            print(f"  (skipping {d.name}: {'not an exposure folder' if t is None else 'no result_<seconds>s.fit'})")
+            continue
+        sets.append((t, max(stacks, key=lambda f: f.stat().st_mtime)))
+    return sorted(sets, key=lambda s: -s[0])
+
+
+def livetime(path: Path, header) -> float:
+    if "LIVETIME" in header:
+        return float(header["LIVETIME"])
+    m = re.search(r"_([0-9]+)s\.fit$", path.name)
+    return float(m.group(1)) if m else 0.0
+
+
+# ---------------------------------------------------------------- Siril
+
+def siril_command():
+    if os.environ.get("SIRIL_CLI"):
+        return shlex.split(os.environ["SIRIL_CLI"])
+    if shutil.which("siril-cli"):
+        return ["siril-cli"]
+    if shutil.which("flatpak"):
+        return ["flatpak", "run", "--command=siril-cli", "org.siril.Siril"]
+    die("siril-cli not found (neither on PATH nor as the org.siril.Siril flatpak).")
+
+
+# Star matching pairs up the brightest stars of two images. Between stacks far apart in
+# exposure (60 s and 0.5 s) those differ: the bright stars clipped flat in the long stack
+# lose their brightness order, the short one keeps it, and matching fails. So each stack
+# is registered onto its next longer neighbour, which has already been aligned onto the
+# longest: pair k (in work/<k>) is hdr_00001 = the aligned stack k-1 (the longest itself
+# for k = 1) and hdr_00002 = stack k, giving work/<k>/r_hdr_00002.fit. Each stack is
+# interpolated once.
+
+def register_script(work: Path, nsets: int, relax: bool) -> str:
+    lines = [
+        "# Generated by astro-hdr: align each exposure set onto the next longer one, already",
+        "# aligned onto the longest, so the result is in the longest set's frame",
+        "requires 1.4.0",
+        "setext fit",
+        "set32bits",
+    ]
+    if relax:
+        lines.append("setfindstar -relax=on")
+    for k in range(1, nsets):
+        lines += [f"cd {work / str(k)}", "setref hdr 1", "register hdr -transf=similarity"]
+    if relax:
+        # Siril remembers star detection settings between runs: restore the defaults
+        lines.append("setfindstar reset")
+    return "\n".join(lines) + "\n"
+
+
+def link_pairs(work: Path, sets):
+    """work/<k>/hdr_00001.fit -> aligned stack k-1, hdr_00002.fit -> stack k."""
+    for k in range(1, len(sets)):
+        d = work / str(k)
+        d.mkdir(parents=True)
+        ref = sets[0][1] if k == 1 else work / str(k - 1) / "r_hdr_00002.fit"
+        (d / "hdr_00001.fit").symlink_to(ref)        # resolves once pair k-1 has run
+        (d / "hdr_00002.fit").symlink_to(sets[k][1])
+
+
+def run_siril(script: str, work: Path, logs: Path):
+    logs.mkdir(parents=True, exist_ok=True)
+    ssf = logs / "register.ssf"
+    ssf.write_text(script)
+    log = logs / f"register-{time.strftime('%Y%m%d-%H%M%S')}.log"
+    print(f"Running Siril (register). Log: {log}")
+    with open(log, "w") as out:
+        rc = subprocess.run(siril_command() + ["-d", str(work), "-s", str(ssf)],
+                            stdout=out, stderr=subprocess.STDOUT).returncode
+    return rc, log
+
+
+# ---------------------------------------------------------------- blending
+
+def as_channels(data: np.ndarray) -> np.ndarray:
+    data = np.asarray(data, dtype=np.float32)
+    return data[np.newaxis] if data.ndim == 2 else data
+
+
+def saturation(img: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Per-channel saturation level: the 99.99th percentile of the valid pixels (the
+    plateau of a clipped core, or the brightest star peaks where nothing clipped)."""
+    return np.array([np.percentile(ch[valid], 99.99) for ch in img], dtype=np.float64)
+
+
+def smoothstep(x):
+    x = np.clip(x, 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def fit_line(x: np.ndarray, y: np.ndarray, rng):
+    """y = a*x + b by least squares with 3-sigma clipping. x is the longer (cleaner)
+    exposure, so its noise doesn't bias the slope."""
+    if x.size > 2_000_000:
+        idx = rng.choice(x.size, 2_000_000, replace=False)
+        x, y = x[idx], y[idx]
+    keep = np.ones(x.size, bool)
+    a = b = 0.0
+    for _ in range(4):
+        a, b = np.polyfit(x[keep], y[keep], 1)
+        r = y - (a * x + b)
+        s = r[keep].std()
+        keep = np.abs(r) < 3 * s
+    return float(a), float(b), int(keep.sum())
+
+
+def blend(sets, imgs, lo, hi, want_map):
+    """Blend registered stacks (longest first). Returns the HDR image in the longest
+    stack's units, the blend map (or None) and a report per step."""
+    rng = np.random.default_rng(0)
+    result = imgs[0].copy()
+    bmap = np.zeros(result.shape[1:], np.float32) if want_map else None
+    A = np.ones(result.shape[0]); B = np.zeros(result.shape[0])   # longest -> result units
+    report = []
+    for k in range(1, len(imgs)):
+        prev, cur = imgs[k - 1], imgs[k]
+        valid_prev = np.any(prev != 0, axis=0)
+        valid_cur = np.any(cur != 0, axis=0)
+        sat = saturation(prev, valid_prev).astype(np.float32)
+        frac = prev / sat[:, None, None]                 # prev as a fraction of saturation
+        unsat = np.all(frac < lo, axis=0)
+        nominal = sets[k][0] / sets[k - 1][0]
+        slopes, offsets, notes = [], [], []
+        for c in range(prev.shape[0]):
+            m = valid_prev & valid_cur & unsat & (frac[c] >= FIT_MIN)
+            if m.sum() >= 2000:
+                a, b, n = fit_line(prev[c][m], cur[c][m], rng)
+            else:
+                a, n = nominal, int(m.sum())
+                low = valid_prev & valid_cur & unsat
+                b = float(np.median(cur[c][low] - a * prev[c][low])) if low.any() else 0.0
+                notes.append(f"channel {c}: only {n} usable pixels, used the exposure ratio")
+            slopes.append(a); offsets.append(b)
+            if not (1 / RATIO_TOLERANCE < a / nominal < RATIO_TOLERANCE):
+                notes.append(f"channel {c}: measured ratio {a:.4f} vs exposure ratio {nominal:.4f}; "
+                             "were these stacks made with astro-preprocess --hdr (no output normalization)?")
+        slopes = np.array(slopes); offsets = np.array(offsets)
+        # a pixel switches to the shorter stack as soon as any channel nears saturation
+        w = (1.0 - smoothstep((frac.max(axis=0) - lo) / (hi - lo))).astype(np.float32)
+        w[~valid_cur] = 1.0
+        # cur -> prev units: (cur - b) / a; then prev -> result units: A*x + B
+        A_cur = A / slopes
+        B_cur = B - A * offsets / slopes
+        scaled = A_cur.astype(np.float32)[:, None, None] * cur + B_cur.astype(np.float32)[:, None, None]
+        result = w * result + (1.0 - w) * scaled
+        if bmap is not None:
+            bmap = w * bmap + (1.0 - w) * k
+        A, B = A_cur, B_cur
+        report.append({
+            "pair": (sets[k - 1][0], sets[k][0]),
+            "slopes": slopes, "nominal": nominal,
+            "replaced": float((w < 0.5).mean()), "blended": float(((w > 0) & (w < 1)).mean()),
+            "notes": notes,
+        })
+    return result, bmap, report
+
+
+def fmt_s(t: float) -> str:
+    return f"{t:g}s"
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(usage="%(prog)s [options] [DIR]")
+    ap.format_help = lambda: __doc__  # --help prints the docstring
+    ap.add_argument("dir", nargs="?", default=".", type=Path)
+    ap.add_argument("--lo", type=float, default=70.0)
+    ap.add_argument("--hi", type=float, default=90.0)
+    ap.add_argument("--relax-stars", action="store_true")
+    ap.add_argument("--no-register", action="store_true")
+    ap.add_argument("--map", action="store_true")
+    ap.add_argument("--keep", action="store_true")
+    ap.add_argument("-n", "--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    if not (0 < args.lo < args.hi <= 100):
+        die("--lo and --hi must satisfy 0 < lo < hi <= 100 (percent of saturation)")
+    lo, hi = args.lo / 100, args.hi / 100
+
+    d = args.dir.resolve()
+    if not d.is_dir():
+        die(f"folder not found: {args.dir}")
+    fdir = find_filter_dir(d)
+    hdr = fdir / "hdr"
+    if " " in str(fdir):
+        die(f"path contains a space, which Siril scripts can't handle: {fdir}")
+
+    sets = find_sets(hdr)
+    if len(sets) < 2:
+        die(f"need stacks of at least two exposure lengths in {hdr} (found {len(sets)}); "
+            "run astro-preprocess --hdr on the filter folder")
+
+    headers = [fits.getheader(f) for _, f in sets]
+    total = sum(livetime(f, h) for (_, f), h in zip(sets, headers))
+    final = fdir / f"result_HDR_{total:.0f}s.fit"
+
+    print(f"Folder:  {fdir}")
+    for (t, f), h in zip(sets, headers):
+        print(f"  {fmt_s(t):>6}  {f.relative_to(fdir)}  ({livetime(f, h):.0f} s)")
+    print(f"Ramp:    {args.lo:g}% to {args.hi:g}% of each longer stack's saturation level")
+    print(f"Output:  {final}")
+    print()
+
+    work = hdr / "work"
+    script = register_script(work, len(sets), args.relax_stars)
+    if args.dry_run:
+        if not args.no_register:
+            print("--- register.ssf (in work/<k>: hdr_00001.fit = set k-1 aligned, "
+                  "hdr_00002.fit = set k; sets longest first, from 0)")
+            print(script)
+        print("Dry run: nothing written.")
+        return
+
+    # ---- 1. register
+    if args.no_register:
+        files = [f for _, f in sets]
+    else:
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir(parents=True)
+        link_pairs(work, sets)
+        rc, log = run_siril(script, work, hdr / "logs")
+        files = [sets[0][1]] + [work / str(k) / "r_hdr_00002.fit" for k in range(1, len(sets))]
+        for k in range(1, len(sets)):
+            if not files[k].exists():
+                later = [fmt_s(t) for t, _ in sets[k + 1:]]
+                die(f"Siril couldn't align the {fmt_s(sets[k][0])} stack to the {fmt_s(sets[k - 1][0])} one"
+                    + (f" (so {', '.join(later)} weren't tried)" if later else "")
+                    + f"; see {log}. Try --relax-stars.")
+        if rc != 0:
+            sys.stderr.write("".join(log.read_text().splitlines(keepends=True)[-20:]))
+            die(f"Siril failed; see {log}")
+
+    imgs = [as_channels(fits.getdata(f)) for f in files]
+    shape = imgs[0].shape
+    for (t, _), im in zip(sets, imgs):
+        if im.shape != shape:
+            die(f"the {fmt_s(t)} stack is {im.shape}, the {fmt_s(sets[0][0])} one {shape}: not aligned")
+
+    # ---- 2-3. match and blend
+    print("Blending:")
+    result, bmap, report = blend(sets, imgs, lo, hi, args.map)
+    for r in report:
+        a, b = r["pair"]
+        meas = ", ".join(f"{s:.4f}" for s in r["slopes"])
+        print(f"  {fmt_s(a):>6} -> {fmt_s(b):<6} ratio {meas} (exposures {r['nominal']:.4f}); "
+              f"{100 * r['replaced']:.2f}% of pixels from {fmt_s(b)}, {100 * r['blended']:.2f}% on the ramp")
+        for n in r["notes"]:
+            warn(n)
+
+    # ---- 4. save, brightest pixel = 100%
+    valid = np.any(imgs[0] != 0, axis=0)
+    peak = float(result[:, valid].max())
+    if peak <= 0:
+        die("the blended image is empty")
+    result = np.clip(result / peak, 0.0, 1.0).astype(np.float32)
+    if result.shape[0] == 1:
+        result = result[0]
+
+    h = headers[0].copy()
+    for key in ("BZERO", "BSCALE", "DATAMIN", "DATAMAX"):
+        h.remove(key, ignore_missing=True, remove_all=True)
+    h["LIVETIME"] = (total, "total exposure of all HDR sets [s]")
+    h["HISTORY"] = "astro-hdr: " + " + ".join(fmt_s(t) for t, _ in sets) + f", ramp {args.lo:g}-{args.hi:g}%"
+    for r in report:
+        a, b = r["pair"]
+        h["HISTORY"] = f"astro-hdr: {fmt_s(b)}/{fmt_s(a)} ratio " + " ".join(f"{s:.5f}" for s in r["slopes"])
+    for old in fdir.glob("result_HDR_*s.fit"):
+        old.unlink()
+    fits.PrimaryHDU(result, h).writeto(final, overwrite=True)
+    if bmap is not None:
+        fits.PrimaryHDU(bmap.astype(np.float32)).writeto(hdr / "blend_map.fit", overwrite=True)
+    if not args.keep and work.exists():
+        shutil.rmtree(work)
+
+    print()
+    print(f"HDR:   {final}")
+    if bmap is not None:
+        print(f"Map:   {hdr / 'blend_map.fit'}")
+    home = str(Path.home())
+    shown = str(fdir).replace(home, "~", 1) if str(fdir).startswith(home) else str(fdir)
+    print(f"Next:  astro-linear {shown}")
+
+
+if __name__ == "__main__":
+    main()
