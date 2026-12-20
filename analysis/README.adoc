@@ -34,10 +34,40 @@ A Python virtualenv with `+astropy+`, `+numpy+` and `+scipy+` preinstalled lives
 
 # Machine-readable:
 ~/astro-scripts/analysis/run_analysis.sh --json frame.fit
+
+# With an explicit autorun log (otherwise auto-found; see below):
+~/astro-scripts/analysis/run_analysis.sh --log autorun.log /path/to/Light
 ----
 
 Accepts any mix of files and directories. Directories are scanned for `+*.fit+`
 and `+*.fits+` (non-recursive).
+
+== Autorun-log context
+
+When an ASIAIR autorun log is available, each sub is annotated with the log
+lines that explain its star shape. `+astro-import+` writes one as
+`+<session>/autorun.log+` next to `+Light/+`, and the tool auto-finds it there
+(beside the frames or one directory up); `+--log FILE+` points at one
+explicitly. Without a log the output is unchanged.
+
+Only the lines that bear on star shape are kept, *verbatim* from the log:
+
+* `+[Guide] Guide star lost+`, `+Select Guide Star failed+`, `+Settle
+failed+`/`+Settle Timeout+` -- the usual causes of a streaked sub
+* `+Meridian Flip+` lines -- the flip inverts the streak position angle, so a
+sub's PA near 0° vs 180° across a flip is the _same_ axis, not a new problem
+* `+[AutoFocus|Begin] ... temperature ...+` -- explains an FWHM change (focus
+drift with temperature) rather than streaking
+
+Procedural chatter (ReSelect/Start Guiding, tracking, plate solves, V-curve
+detail, mount slews, normal dithers) is dropped.
+
+A sub owns the log lines from its own exposure start to the *next* sub's start
+(the last sub, to its start + exposure). Matching is by the local timestamp in
+the file name, which shares the log's clock -- not the FITS `+DATE-OBS+`, which
+is UTC. The terminal prints kept lines indented under each sub; `+--csv+` adds
+`+n_events+` (sortable, to surface the troubled subs) and `+events+` (the kept
+lines joined by `+ | +`); `+--json+` adds `+n_events+` and an `+events+` array.
 
 == Metrics
 

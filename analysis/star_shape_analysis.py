@@ -16,15 +16,26 @@ second moments to get semi-major/minor axes, then reports:
                       random (likely optical/seeing, not tracking).
   - mean_streak_pa  : mean position angle (deg) of the streaking
 
+If an ASIAIR autorun log is available (astro-import writes one as
+<session>/autorun.log beside Light/), each sub is also annotated with the log
+lines that explain its star shape -- guide-star losses, failed/timed-out
+settles, meridian flips and autofocus/temperature -- taken verbatim from the
+log, dropping the procedural chatter (ReSelect/Start Guiding, plate solves,
+V-curve detail, normal dithers). A sub's window runs from its own exposure
+start to the next sub's start. Pass --log FILE, or let it auto-find
+../autorun.log next to the frames. Without a log the output is unchanged.
+
 Usage:
   star_shape_analysis.py FILE.fit [FILE2.fit ...]          # per-frame lines
   star_shape_analysis.py --csv OUT.csv DIR_OR_FILES...     # batch to CSV
   star_shape_analysis.py --json FILE.fit                   # machine-readable
+  star_shape_analysis.py --log autorun.log DIR             # explicit log
 
 Needs: numpy, scipy, astropy. On NixOS set LD_LIBRARY_PATH to a gcc-lib
 containing libstdc++.so.6 before running (see run_analysis.sh wrapper).
 """
-import sys, os, glob, csv, json
+import sys, os, glob, csv, json, re
+from datetime import datetime, timedelta
 import numpy as np
 from astropy.io import fits
 from scipy import ndimage
@@ -118,6 +129,89 @@ def analyze(path, thresh_sigma=8.0, min_pix=5, max_pix=400, edge=20,
     )
 
 
+# --- autorun-log context -----------------------------------------------------
+
+# ASIAIR log lines worth keeping as per-sub context: the problems that explain a
+# bad sub, meridian flips (which flip the streak PA), and autofocus (temperature
+# explains FWHM). Everything else -- ReSelect/Start Guiding, tracking, plate
+# solves, V-curve/focus-star detail, mount slews, normal dithers -- is dropped.
+_KEEP_LINE = re.compile(
+    r"Guide star lost"
+    r"|Select Guide Star failed"
+    r"|Settle failed"
+    r"|Settle Timeout"
+    r"|Meridian Flip"
+    r"|\[AutoFocus\|Begin\]"
+)
+_LOG_STAMP = re.compile(r"^(\d{4})/(\d{2})/(\d{2}) (\d{2}):(\d{2}):(\d{2})")
+
+
+def parse_log(path):
+    """Return a time-ordered list of (datetime, raw_line) for the kept lines."""
+    events = []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            m = _LOG_STAMP.match(line)
+            if not m or not _KEEP_LINE.search(line):
+                continue
+            y, mo, d, h, mi, s = map(int, m.groups())
+            events.append((datetime(y, mo, d, h, mi, s), line))
+    events.sort(key=lambda e: e[0])
+    return events
+
+
+_NAME_STAMP = re.compile(r"_(\d{8})-(\d{6})_")
+
+
+def frame_start(path):
+    """Exposure start of a sub, from the local timestamp in its file name.
+
+    The ASIAIR encodes the local capture time as _YYYYMMDD-HHMMSS_, which is the
+    same local clock the autorun log uses. (FITS DATE-OBS is UTC, so it would be
+    offset from the log by the site's UTC offset -- don't use it here.)
+    """
+    m = _NAME_STAMP.search(os.path.basename(path))
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
+    except ValueError:
+        return None
+
+
+def attach_log(results, files, events):
+    """Assign each kept log line to the sub whose window contains it.
+
+    A sub owns [its start, the next sub's start); the last sub owns
+    [start, start + EXPTIME]. Sets r['events'] (list of raw lines) on each
+    result that has a readable start time.
+    """
+    starts = [(frame_start(f), i) for i, f in enumerate(files)]
+    ordered = sorted((s, i) for s, i in starts if s is not None)
+    for pos, (start, idx) in enumerate(ordered):
+        if pos + 1 < len(ordered):
+            end = ordered[pos + 1][0]
+        else:  # last sub: use its own exposure length
+            try:
+                exp = float(fits.getheader(files[idx]).get("EXPTIME", 0) or 0)
+            except Exception:
+                exp = 0
+            end = start + timedelta(seconds=exp)
+        results[idx]["events"] = [ln for t, ln in events if start <= t < end]
+
+
+def find_log(files):
+    """Auto-find autorun.log: next to the frames, or one directory up."""
+    for f in files:
+        d = os.path.dirname(os.path.abspath(f))
+        for cand in (os.path.join(d, "autorun.log"),
+                     os.path.join(os.path.dirname(d), "autorun.log")):
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
 def expand(args):
     files = []
     for a in args:
@@ -130,17 +224,29 @@ def expand(args):
 
 
 def main():
-    argv = sys.argv[1:]
+    # flags (--csv OUT, --json, --log FILE) may appear in any order before the
+    # files/dirs; everything else is a path.
     out_csv = None
     out_json = False
-    if argv and argv[0] == "--csv":
-        out_csv = argv[1]; argv = argv[2:]
-    elif argv and argv[0] == "--json":
-        out_json = True; argv = argv[1:]
+    log_path = None
+    rest = []
+    argv = sys.argv[1:]
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--csv":
+            out_csv = argv[i + 1]; i += 2
+        elif a == "--json":
+            out_json = True; i += 1
+        elif a == "--log":
+            log_path = argv[i + 1]; i += 2
+        else:
+            rest.append(a); i += 1
 
-    files = expand(argv)
+    files = expand(rest)
     if not files:
-        print("usage: star_shape_analysis.py [--csv OUT.csv|--json] FILES_OR_DIRS")
+        print("usage: star_shape_analysis.py [--csv OUT.csv|--json] "
+              "[--log FILE] FILES_OR_DIRS")
         sys.exit(1)
 
     results = []
@@ -150,7 +256,19 @@ def main():
         except Exception as e:
             r = dict(path=f, error=str(e))
         results.append(r)
-        if not out_csv and not out_json:
+        if out_csv or out_json:
+            sys.stderr.write(f"\r{i}/{len(files)}   ")
+            sys.stderr.flush()
+
+    # attach autorun-log context (needs all results first: a sub's window ends
+    # at the next sub's start). Explicit --log, else auto-find beside the frames.
+    if log_path is None:
+        log_path = find_log(files)
+    if log_path and os.path.isfile(log_path):
+        attach_log(results, files, parse_log(log_path))
+
+    if not out_csv and not out_json:
+        for i, (f, r) in enumerate(zip(files, results), 1):
             name = os.path.basename(f)
             if r.get("insufficient") or r.get("error"):
                 print(f"{i:3d}/{len(files)} {name}  -> {r.get('error','few stars')}")
@@ -160,20 +278,24 @@ def main():
                       f"p90={r['p90_elong']}  streak_frac={r['frac_streak']}  "
                       f"PA_conc={r['pa_concentration']} PA={r['mean_streak_pa']} "
                       f"(n={r['nstars']})")
-        else:
-            sys.stderr.write(f"\r{i}/{len(files)}   ")
-            sys.stderr.flush()
+            for ln in r.get("events", []):
+                print(f"      | {ln}")
 
     if out_csv:
         keys = ["path", "nstars", "med_fwhm", "med_elong", "p90_elong",
-                "frac_streak", "pa_concentration", "mean_streak_pa"]
+                "frac_streak", "pa_concentration", "mean_streak_pa",
+                "n_events", "events"]
         with open(out_csv, "w", newline="") as fh:
             wri = csv.DictWriter(fh, fieldnames=keys, extrasaction="ignore")
             wri.writeheader()
             for r in results:
-                wri.writerow(r)
+                ev = r.get("events", [])
+                row = dict(r, n_events=len(ev), events=" | ".join(ev))
+                wri.writerow(row)
         sys.stderr.write(f"\nwrote {out_csv}\n")
     elif out_json:
+        for r in results:
+            r["n_events"] = len(r.get("events", []))
         print(json.dumps(results, indent=2))
 
 

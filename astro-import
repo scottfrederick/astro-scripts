@@ -31,6 +31,12 @@
 # session by date: the flats of the session's own night, or failing that the
 # nearest night within two days (with a warning). --flats overrides the match.
 #
+# The ASIAIR autorun log(s) for the session are copied in too, concatenated into
+# <session>/autorun.log. A log belongs to the session when any timestamp in it
+# falls on the session's night, so a run that crossed midnight into a log named
+# for the next day still comes along. The analysis tools read this for per-sub
+# context (guiding, meridian flips, focus).
+#
 # The card is found automatically: an ASIAIR-labelled volume (holding an ASIAIR
 # subfolder) under /run/media/$USER, /media/$USER, /media, /mnt or /Volumes.
 # Override with --card or the ASIAIR_CARD environment variable.
@@ -239,6 +245,31 @@ else
   fi
 fi
 
+# ---------------------------------------------------------------- collect logs
+
+# An autorun log belongs to this session when any timestamp in it falls on the
+# session's night (night_of, the same 12 h-shifted rule as the frames), so a run
+# that crossed midnight into a 2026-12-20-named log still matches 2026-12-19.
+# The 12 h shift means the night runs from noon on `night` to noon the next day;
+# compare each log line's "YYYY/MM/DD HH:MM" stamp against that half-open window
+# as plain strings (ISO order sorts correctly), which avoids a date(1) call per
+# line. The _CHN.txt twins are the Chinese-language copies; skip them.
+win_lo="$(date -d "$night 12:00" '+%Y/%m/%d %H:%M')"
+win_hi="$(date -d "$night 12:00 +1 day" '+%Y/%m/%d %H:%M')"
+logs=()
+for lg in "$card"/log/Autorun_Log_*.txt; do
+  [[ "$lg" == *_CHN.txt ]] && continue
+  [[ -f "$lg" ]] || continue
+  if awk -v lo="$win_lo" -v hi="$win_hi" '
+      match($0, /^[0-9]{4}\/[0-9]{2}\/[0-9]{2} [0-9]{2}:[0-9]{2}/) {
+        s = substr($0, RSTART, RLENGTH)
+        if (s >= lo && s < hi) { found = 1; exit }
+      }
+      END { exit !found }' "$lg"; then
+    logs+=("$lg")
+  fi
+done
+
 # ---------------------------------------------------------------- plan and copy
 
 dest="$astro_dir/$dest_target/$filter/$night"
@@ -253,6 +284,11 @@ if [[ ${#flats[@]} -gt 0 ]]; then
   echo "Flats:     ${#flats[@]}  from ${flat_note}"
 else
   echo "Flats:     none"
+fi
+if [[ ${#logs[@]} -gt 0 ]]; then
+  echo "Log:       ${#logs[@]} autorun log(s) -> $dest/autorun.log"
+else
+  echo "Log:       none matched this night"
 fi
 echo "Dest:      $dest/{Light,Flat}"
 
@@ -286,5 +322,14 @@ copy_into() {
 
 copy_into "$dest/Light" "${lights[@]}"
 copy_into "$dest/Flat"  "${flats[@]}"
+
+# concatenate the matched logs (glob order = capture-start order) into one
+# autorun.log beside Light/Flat, unless it already exists (unless --force).
+if [[ ${#logs[@]} -gt 0 ]]; then
+  if [[ $force -eq 1 || ! -f "$dest/autorun.log" ]]; then
+    mkdir -p "$dest"
+    cat "${logs[@]}" > "$dest/autorun.log"
+  fi
+fi
 
 echo "Done. Next: astro-preprocess $astro_dir/$dest_target/$filter $night"

@@ -914,6 +914,12 @@ Flats carry no target or filter, only a timestamp, so they are matched to the
 session by date: the flats of the session's own night, or failing that the
 nearest night within two days (with a warning). --flats overrides the match.
 
+The ASIAIR autorun log(s) for the session are copied in too, concatenated into
+<session>/autorun.log. A log belongs to the session when any timestamp in it
+falls on the session's night, so a run that crossed midnight into a log named
+for the next day still comes along. The analysis tools read this for per-sub
+context (guiding, meridian flips, focus).
+
 The card is found automatically: an ASIAIR-labelled volume (holding an ASIAIR
 subfolder) under /run/media/$USER, /media/$USER, /media, /mnt or /Volumes.
 Override with --card or the ASIAIR_CARD environment variable.
