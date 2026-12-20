@@ -160,7 +160,10 @@ if [[ -z "$card" ]]; then
   found=()
   for root in "/run/media/$USER" "/media/$USER" /media /mnt /Volumes; do
     [[ -d "$root" ]] || continue
-    for v in "$root"/ASIAIR; do
+    # the volume label's case varies (SSD "ASIAIR", direct USB "asiair"), so
+    # match it case-insensitively rather than globbing one fixed spelling.
+    for v in "$root"/*; do
+      [[ -d "$v" && "${v##*/}" == [Aa][Ss][Ii][Aa][Ii][Rr] ]] || continue
       c="$(card_root "$v")" && found+=("$c")
     done
   done
