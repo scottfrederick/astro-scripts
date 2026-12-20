@@ -1,0 +1,287 @@
+#!/usr/bin/env bash
+#
+# astro-import: copy one night of one target off the ASIAIR card into the
+# target/filter/session layout that astro-preprocess expects.
+#
+#   astro-import --filter FILTER --night YYYY-MM-DD [options] CARD-TARGET [DEST-TARGET]
+#
+# The ASIAIR writes every target's lights into one flat set of folders on the
+# card and keeps no date or filter folders of its own:
+#   <card>/Plan/Light/<target>/Light_<target>_<exp>_..._<YYYYMMDD-HHMMSS>_*.fit
+#   <card>/Plan/Flat/Flat_<exp>_..._<YYYYMMDD-HHMMSS>_*.fit
+#   <card>/Autorun/Flat/Flat_<exp>_..._<YYYYMMDD-HHMMSS>_*.fit
+# This copies one target's lights for one session into
+#   ~/Astro/<target>/<filter>/<session>/Light
+# and the flats that go with that session into
+#   ~/Astro/<target>/<filter>/<session>/Flat
+# so each session folder has its own flats, the way astro-preprocess wants them.
+#
+# A session is named for its evening date but runs past midnight; lights and
+# flats are placed by the local timestamp in their name, shifted 12 hours so
+# frames after midnight count as the evening before (the same rule
+# astro-preprocess uses). --night is that evening date.
+#
+# The camera is one-shot-colour and the filter (L-Pro, L-eXtreme, ...) is a
+# screw-in the ASIAIR never records, so it is not in the name or the FITS
+# header: you name it with --filter. A night that switched filters is imported
+# once per filter, each run restricted to that filter's clock window with
+# --from/--to.
+#
+# Flats carry no target or filter, only a timestamp, so they are matched to the
+# session by date: the flats of the session's own night, or failing that the
+# nearest night within two days (with a warning). --flats overrides the match.
+#
+# The card is found automatically: an ASIAIR-labelled volume (holding an ASIAIR
+# subfolder) under /run/media/$USER, /media/$USER, /media, /mnt or /Volumes.
+# Override with --card or the ASIAIR_CARD environment variable.
+#
+# Options:
+#       --filter FILTER   none, broadband, narrowband or dualband (required)
+#       --night DATE      session evening date, YYYY-MM-DD (required)
+#       --from HH:MM      keep only lights at or after this local time
+#       --to HH:MM        keep only lights before this local time
+#       --flats SPEC      flats to use: a YYYY-MM-DD night or a shell glob,
+#                         instead of the nearest-night match
+#       --card DIR        the ASIAIR card (the folder holding Plan and Autorun)
+#   -o, --astro-dir DIR   the Astro tree to import into (default ~/Astro)
+#   -n, --dry-run         show what would be copied, copy nothing
+#   -f, --force           recopy frames already at the destination
+#   -h, --help            this help
+#
+# Examples:
+#   astro-import --filter broadband --night 2026-11-18 'IC 1805'
+#   astro-import --filter none --night 2026-11-07 'M 33'
+#   astro-import --filter dualband --night 2026-11-18 'NGC 281 PacMan' NGC281
+#   astro-import --filter broadband --night 2026-11-18 --to 23:30 'IC 1805'
+#   astro-import --filter dualband  --night 2026-11-18 --from 23:30 'IC 1805'
+#   astro-import --filter broadband --night 2026-11-18 --flats 2026-11-19 'IC 1805'
+#   astro-import -n --filter none --night 2026-11-07 'M 33'
+
+set -euo pipefail
+shopt -s nullglob
+
+filter=""
+night=""
+from=""
+to=""
+flats_spec=""
+card=""
+astro_dir="$HOME/Astro"
+dry_run=0
+force=0
+card_target=""
+dest_target=""
+
+usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; }
+die()   { echo "error: $*" >&2; exit 1; }
+warn()  { echo "  WARNING: $*" >&2; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --filter)        filter="$2"; shift 2 ;;
+    --night)         night="$2"; shift 2 ;;
+    --from)          from="$2"; shift 2 ;;
+    --to)            to="$2"; shift 2 ;;
+    --flats)         flats_spec="$2"; shift 2 ;;
+    --card)          card="$2"; shift 2 ;;
+    -o|--astro-dir)  astro_dir="$2"; shift 2 ;;
+    -n|--dry-run)    dry_run=1; shift ;;
+    -f|--force)      force=1; shift ;;
+    -h|--help)       usage; exit 0 ;;
+    -*)              echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+    *)               if [[ -z "$card_target" ]]; then card_target="$1"
+                     elif [[ -z "$dest_target" ]]; then dest_target="$1"
+                     else die "unexpected argument: $1"; fi; shift ;;
+  esac
+done
+
+[[ -n "$filter" ]] || die "--filter is required (none, broadband, narrowband or dualband)"
+case "$filter" in
+  none|broadband|narrowband|dualband) ;;
+  *) die "--filter must be none, broadband, narrowband or dualband" ;;
+esac
+[[ -n "$night" ]] || die "--night is required (the session evening date, YYYY-MM-DD)"
+[[ "$night" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "--night must be a date such as 2026-11-18"
+date -d "$night" +%Y-%m-%d >/dev/null 2>&1 || die "--night is not a real date: $night"
+for opt in from:"$from" to:"$to"; do
+  v="${opt#*:}"; [[ -z "$v" || "$v" =~ ^[0-2][0-9]:[0-5][0-9]$ ]] || die "--${opt%%:*} must be a time such as 23:30"
+done
+[[ -n "$card_target" ]] || die "name the target as it appears on the card, e.g. 'IC 1805'"
+
+# dest target defaults to the card name with its spaces removed: "IC 1805" -> "IC1805"
+[[ -n "$dest_target" ]] || dest_target="${card_target// /}"
+
+# ---------------------------------------------------------------- helpers
+
+# night of a capture, from the local timestamp in an ASIAIR name, shifted 12 h so
+# frames after midnight count as the evening before. (Mirrors astro-preprocess.)
+night_of() {
+  [[ "$(basename "$1")" =~ _([0-9]{8})-([0-9]{6})_ ]] || { echo "?"; return; }
+  date -d "${BASH_REMATCH[1]} ${BASH_REMATCH[2]:0:2}:${BASH_REMATCH[2]:2:2} 12 hours ago" +%Y-%m-%d 2>/dev/null || echo "?"
+}
+
+# minutes-since-noon of an HH:MM time, so an evening-through-morning session is
+# monotonic: 12:00 -> 0, 23:59 -> 719, 00:00 -> 720, 11:59 -> 1439. This is the
+# same noon-to-noon framing that night_of's 12 h shift uses, so a --from/--to
+# window spanning midnight compares correctly.
+mins_since_noon() {
+  local h=$((10#${1%%:*})) m=$((10#${1##*:}))
+  echo $(( ( (h - 12 + 24) % 24 ) * 60 + m ))
+}
+
+# minutes-since-noon of a capture, from the timestamp in its name.
+frame_mins() {
+  [[ "$(basename "$1")" =~ _[0-9]{8}-([0-9]{2})([0-9]{2})[0-9]{2}_ ]] || { echo "?"; return; }
+  mins_since_noon "${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"
+}
+
+# whole minutes between two YYYY-MM-DD nights, absolute value not needed here.
+night_gap() {
+  local a b; a="$(date -d "$1" +%s)"; b="$(date -d "$2" +%s)"
+  echo $(( (a - b) / 86400 ))
+}
+
+# ---------------------------------------------------------------- find the card
+
+# the Plan/Autorun folders may sit directly on the card or in an ASIAIR
+# subfolder (the ASIAIR app writes into an ASIAIR folder on an ASIAIR volume,
+# so the usual path is .../ASIAIR/ASIAIR/Plan). Resolve either shape.
+card_root() {
+  local d="${1%/}"
+  if [[ -d "$d/Plan" || -d "$d/Autorun" ]]; then echo "$d"
+  elif [[ -d "$d/ASIAIR/Plan" || -d "$d/ASIAIR/Autorun" ]]; then echo "$d/ASIAIR"
+  else return 1; fi
+}
+
+if [[ -z "$card" ]]; then
+  card="${ASIAIR_CARD:-}"
+fi
+if [[ -z "$card" ]]; then
+  found=()
+  for root in "/run/media/$USER" "/media/$USER" /media /mnt /Volumes; do
+    [[ -d "$root" ]] || continue
+    for v in "$root"/ASIAIR; do
+      c="$(card_root "$v")" && found+=("$c")
+    done
+  done
+  case ${#found[@]} in
+    0) die "no ASIAIR card found; pass --card DIR or set ASIAIR_CARD (looked under /run/media/$USER, /media/$USER, /media, /mnt, /Volumes)" ;;
+    1) card="${found[0]}" ;;
+    *) die "found more than one ASIAIR card ($(printf '%s ' "${found[@]}")); pick one with --card" ;;
+  esac
+else
+  card="$(card_root "$card")" || die "$card has no Plan or Autorun folder (nor an ASIAIR subfolder with them); is it an ASIAIR card? (pass --card or set ASIAIR_CARD)"
+fi
+
+# ---------------------------------------------------------------- collect lights
+
+light_src="$card/Plan/Light/$card_target"
+[[ -d "$light_src" ]] || die "$light_src not found; check the target name as it appears on the card (e.g. 'IC 1805')"
+
+from_m=""; [[ -n "$from" ]] && from_m="$(mins_since_noon "$from")"
+to_m="";   [[ -n "$to"   ]] && to_m="$(mins_since_noon "$to")"
+
+lights=()
+skipped_night=0 skipped_window=0
+for f in "$light_src"/Light_*.fit; do
+  [[ "$(night_of "$f")" == "$night" ]] || { skipped_night=$((skipped_night + 1)); continue; }
+  if [[ -n "$from" || -n "$to" ]]; then
+    fm="$(frame_mins "$f")"
+    [[ -z "$from" || $fm -ge $from_m ]] || { skipped_window=$((skipped_window + 1)); continue; }
+    [[ -z "$to"   || $fm -lt $to_m  ]] || { skipped_window=$((skipped_window + 1)); continue; }
+  fi
+  lights+=("$f")
+done
+
+[[ ${#lights[@]} -gt 0 ]] || die "no lights for '$card_target' on the night of $night${from:+ from $from}${to:+ to $to} (in $light_src)"
+
+# ---------------------------------------------------------------- collect flats
+
+flat_pool=()
+for d in "$card/Plan/Flat" "$card/Autorun/Flat"; do
+  [[ -d "$d" ]] || continue
+  for f in "$d"/Flat_*.fit; do flat_pool+=("$f"); done
+done
+
+flats=()
+flat_note=""
+if [[ -n "$flats_spec" ]]; then
+  if [[ "$flats_spec" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+    for f in "${flat_pool[@]}"; do [[ "$(night_of "$f")" == "$flats_spec" ]] && flats+=("$f"); done
+    flat_note="night $flats_spec (from --flats)"
+    [[ ${#flats[@]} -gt 0 ]] || warn "no flats on the night of $flats_spec; this session will have no flats"
+  else
+    # a shell glob; let the shell expand it
+    for f in $flats_spec; do [[ -f "$f" ]] && flats+=("$f"); done
+    flat_note="--flats $flats_spec"
+    [[ ${#flats[@]} -gt 0 ]] || warn "--flats $flats_spec matched no files; this session will have no flats"
+  fi
+else
+  # default: this session's own night, else the nearest night within two days.
+  declare -A by_night=()
+  for f in "${flat_pool[@]}"; do n="$(night_of "$f")"; [[ "$n" == "?" ]] && continue; by_night["$n"]+="$f"$'\n'; done
+  best_night="" best_gap=99999
+  for n in "${!by_night[@]}"; do
+    g="$(night_gap "$night" "$n")"; g=${g#-}
+    (( g < best_gap )) && { best_gap=$g; best_night="$n"; }
+  done
+  if [[ -z "$best_night" ]]; then
+    warn "no flats on the card; this session will have no flats"
+  elif (( best_gap > 2 )); then
+    warn "nearest flats are $best_gap nights away (night of $best_night); pass --flats to choose deliberately. Skipping flats."
+  else
+    while IFS= read -r f; do [[ -n "$f" ]] && flats+=("$f"); done <<< "${by_night[$best_night]}"
+    if (( best_gap == 0 )); then flat_note="night $best_night (same night)"
+    else flat_note="night $best_night ($best_gap night(s) away)"; fi
+  fi
+fi
+
+# ---------------------------------------------------------------- plan and copy
+
+dest="$astro_dir/$dest_target/$filter/$night"
+
+echo "Card:      $card"
+echo "Target:    $card_target  ->  $dest_target"
+echo "Session:   $night${from:+  from $from}${to:+  to $to}"
+echo "Filter:    $filter"
+window_skip=""; [[ -n "$from" || -n "$to" ]] && window_skip=", $skipped_window outside the window"
+echo "Lights:    ${#lights[@]}  (skipped $skipped_night other nights$window_skip)"
+if [[ ${#flats[@]} -gt 0 ]]; then
+  echo "Flats:     ${#flats[@]}  from ${flat_note}"
+else
+  echo "Flats:     none"
+fi
+echo "Dest:      $dest/{Light,Flat}"
+
+# thumbnails (<name>_thn.jpg) are carried alongside each frame when the card has them
+thumbs=0
+for f in "${lights[@]}" "${flats[@]}"; do [[ -f "${f%.fit}_thn.jpg" ]] && thumbs=$((thumbs + 1)); done
+(( thumbs > 0 )) && echo "Thumbnails: $thumbs  (copied beside their frames)"
+
+if [[ $dry_run -eq 1 ]]; then
+  echo "(dry run; nothing copied)"
+  exit 0
+fi
+
+rsync_opts=(-a --info=progress2)
+[[ $force -eq 1 ]] || rsync_opts+=(--ignore-existing)
+
+# copy the given .fit frames into destdir, each with its ASIAIR thumbnail
+# (the sibling <name>_thn.jpg) if the card has one.
+copy_into() {
+  local destdir="$1"; shift
+  [[ $# -gt 0 ]] || return 0
+  local files=() f thumb
+  for f in "$@"; do
+    files+=("$f")
+    thumb="${f%.fit}_thn.jpg"
+    [[ -f "$thumb" ]] && files+=("$thumb")
+  done
+  mkdir -p "$destdir"
+  rsync "${rsync_opts[@]}" "${files[@]}" "$destdir/"
+}
+
+copy_into "$dest/Light" "${lights[@]}"
+copy_into "$dest/Flat"  "${flats[@]}"
+
+echo "Done. Next: astro-preprocess $astro_dir/$dest_target/$filter $night"

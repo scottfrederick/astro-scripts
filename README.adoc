@@ -23,6 +23,7 @@ The scripts assume inputs use the same conventions as https://www.zwoastro.com/p
 |`+planet-align+` |python |Register frames on the planet's centroid
 |`+planet-crop+` |python |Crop planetary FITS images to a fixed size around the planet
 |`+planet-dehalo+` |python |Subtract the glow around an overexposed planet
+|`+astro-import+` |bash |Copy one night of one target off the ASIAIR card into the target/filter/session layout
 |`+astro-preprocess+` |bash |Calibrate, register and stack ASIAIR sessions with Siril
 |`+astro-hoo+` |bash |Combine dual-band Ha and OIII stacks into HOO, aligned to the broadband stack
 |`+astro-hdr+` |python |Blend stacks of several exposure lengths into one linear HDR image
@@ -97,6 +98,20 @@ OIII images and combined with `+astro-hoo+`
 
 Each filter folder is stacked on its own, into `+~/Astro/<target>-processed/<filter>+`.
 
+The ASIAIR card has no filter or session folders of its own, so `+astro-import+` lays this
+layout out as it copies one night of one target off the card. The camera's filter (L-Pro,
+L-eXtreme, ...) is a screw-in the ASIAIR never records, so you name it with `+--filter+`; a
+night that switched filters is imported once per filter with `+--from+`/`+--to+`. Flats, which
+carry no target, are matched to the session by date. For example:
+
+[source,sh]
+----
+astro-import --filter broadband --night 2026-11-07 'M 33'              # -> ~/Astro/M33/broadband/2026-11-07
+astro-import --filter dualband  --night 2026-11-18 'IC 1805'           # Ha + OIII night
+astro-import --filter broadband --night 2026-11-18 --to 23:30 'IC 1805'   # L-Pro first half
+astro-import --filter dualband  --night 2026-11-18 --from 23:30 'IC 1805' # L-eXtreme second half
+----
+
 === Choosing a workflow
 
 Match what you shot to a workflow, then follow its numbered steps:
@@ -134,6 +149,8 @@ All the deep-sky workflows share one spine; the dual-band and HDR variants add a
 step or a flag, but the shape is the same:
 
 ----
+astro-import             copy a night off the ASIAIR card  (one target, one filter)
+  |
 astro-preprocess         stack each filter folder          (--hdr: stack per exposure)
   |                                                         (--relaxed: keep trailed subs)
   +-- astro-hdr           blend exposures into one stack    (HDR only)
@@ -860,6 +877,68 @@ Options:
 Examples:
   planet-dehalo Saturn-moons_2026-11-09-0_5s_linear.fit
   planet-dehalo --model --sectors 1 image.fit       # one sector = circular rings
+----
+
+=== astro-import
+
+[source,text]
+----
+astro-import: copy one night of one target off the ASIAIR card into the
+target/filter/session layout that astro-preprocess expects.
+
+  astro-import --filter FILTER --night YYYY-MM-DD [options] CARD-TARGET [DEST-TARGET]
+
+The ASIAIR writes every target's lights into one flat set of folders on the
+card and keeps no date or filter folders of its own:
+  <card>/Plan/Light/<target>/Light_<target>_<exp>_..._<YYYYMMDD-HHMMSS>_*.fit
+  <card>/Plan/Flat/Flat_<exp>_..._<YYYYMMDD-HHMMSS>_*.fit
+  <card>/Autorun/Flat/Flat_<exp>_..._<YYYYMMDD-HHMMSS>_*.fit
+This copies one target's lights for one session into
+  ~/Astro/<target>/<filter>/<session>/Light
+and the flats that go with that session into
+  ~/Astro/<target>/<filter>/<session>/Flat
+so each session folder has its own flats, the way astro-preprocess wants them.
+
+A session is named for its evening date but runs past midnight; lights and
+flats are placed by the local timestamp in their name, shifted 12 hours so
+frames after midnight count as the evening before (the same rule
+astro-preprocess uses). --night is that evening date.
+
+The camera is one-shot-colour and the filter (L-Pro, L-eXtreme, ...) is a
+screw-in the ASIAIR never records, so it is not in the name or the FITS
+header: you name it with --filter. A night that switched filters is imported
+once per filter, each run restricted to that filter's clock window with
+--from/--to.
+
+Flats carry no target or filter, only a timestamp, so they are matched to the
+session by date: the flats of the session's own night, or failing that the
+nearest night within two days (with a warning). --flats overrides the match.
+
+The card is found automatically: an ASIAIR-labelled volume (holding an ASIAIR
+subfolder) under /run/media/$USER, /media/$USER, /media, /mnt or /Volumes.
+Override with --card or the ASIAIR_CARD environment variable.
+
+Options:
+      --filter FILTER   none, broadband, narrowband or dualband (required)
+      --night DATE      session evening date, YYYY-MM-DD (required)
+      --from HH:MM      keep only lights at or after this local time
+      --to HH:MM        keep only lights before this local time
+      --flats SPEC      flats to use: a YYYY-MM-DD night or a shell glob,
+                        instead of the nearest-night match
+      --card DIR        the ASIAIR card (the folder holding Plan and Autorun)
+  -o, --astro-dir DIR   the Astro tree to import into (default ~/Astro)
+  -n, --dry-run         show what would be copied, copy nothing
+  -f, --force           recopy frames already at the destination
+  -h, --help            this help
+
+Examples:
+  astro-import --filter broadband --night 2026-11-18 'IC 1805'
+  astro-import --filter none --night 2026-11-07 'M 33'
+  astro-import --filter dualband --night 2026-11-18 'NGC 281 PacMan' NGC281
+  astro-import --filter broadband --night 2026-11-18 --to 23:30 'IC 1805'
+  astro-import --filter dualband  --night 2026-11-18 --from 23:30 'IC 1805'
+  astro-import --filter broadband --night 2026-11-18 --flats 2026-11-19 'IC 1805'
+  astro-import -n --filter none --night 2026-11-07 'M 33'
 ----
 
 === astro-preprocess
