@@ -27,6 +27,7 @@ The scripts assume inputs use the same conventions as https://www.zwoastro.com/p
 |`+astro-hoo+` |bash |Combine dual-band Ha and OIII stacks into HOO, aligned to the broadband stack
 |`+astro-hdr+` |python |Blend stacks of several exposure lengths into one linear HDR image
 |`+astro-linear+` |bash |Headless linear processing of a stack with Siril
+|`+astro-palette+` |bash |Stretch a starless HOO image's Ha and OIII separately and compose it in color palettes
 |`+astro-export+` |bash |Save finished images as JPEG with Siril, optionally enlarged
 |`+astro-measure+` |python |Measure star FWHM, the crop a stack needs, and whether lights were moonlit
 |===
@@ -95,6 +96,65 @@ one of
 OIII images and combined with `+astro-hoo+`
 
 Each filter folder is stacked on its own, into `+~/Astro/<target>-processed/<filter>+`.
+
+=== Choosing a workflow
+
+Match what you shot to a workflow, then follow its numbered steps:
+
+[cols="3,4,2",options="header"]
+|===
+|What you shot |Workflow |Spine
+
+|A planet, as short video clips (lucky imaging)
+|<<_planetary,Planetary>>
+|PSS
+
+|A planet's faint moons, to composite under a planet image
+|<<_planet_with_moons_background_for_compositing,Planet with moons>>
+|planet
+
+|A galaxy or nebula, one filter (`+none+`, `+broadband+` or `+narrowband+`)
+|<<_deep_sky,Deep-sky>>
+|deep-sky
+
+|A nebula with a dual-band filter, for colorful Ha/OIII palettes
+|<<_deep_sky_with_dual_band_hoo,Deep-sky with dual-band (HOO)>>
+|deep-sky + HOO
+
+|A bright-cored target (e.g. M42) at several exposure lengths, one filter
+|<<_deep_sky_hdr_bright_cores,Deep-sky HDR>>
+|deep-sky + HDR
+
+|A bright-cored target at several exposure lengths, dual-band filter
+|<<_deep_sky_hdr_with_dual_band_hoo,Deep-sky HDR with dual-band (HOO)>>
+|deep-sky + HDR + HOO
+|===
+
+All the deep-sky workflows share one spine; the dual-band and HDR variants add a
+step or a flag, but the shape is the same:
+
+----
+astro-preprocess         stack each filter folder          (--hdr: stack per exposure)
+  |                                                         (--relaxed: keep trailed subs)
+  +-- astro-hdr           blend exposures into one stack    (HDR only)
+  +-- astro-hoo           combine Ha + OIII into HOO        (dual-band only)
+  |
+astro-linear             crop, gradient, color, starless + star mask
+  |
+  +-- astro-palette       stretch Ha/OIII into color palettes  (dual-band only)
+  |
+(by hand in Siril)       stretch, Star Recomposition, finish
+  |
+astro-export             save a JPEG
+----
+
+Three choices cut across every deep-sky workflow; each has a note under
+<<_deep_sky_processing_notes>>:
+
+* *Was it moonlit?* -> <<moonlit-nights>> (reject the worst gradients up front)
+* *Was it unguided / tracking only?* -> <<unguided-data>> (`+--relaxed+`, so trailed
+subs still add nebula signal)
+* *Mixed exposure lengths for a bright core?* -> use an HDR workflow (`+--hdr+`)
 
 === Planetary
 
@@ -265,7 +325,7 @@ astro-export ~/Astro/M33-processed/broadband/M33_broadband_final.fit
 
 Writes a JPEG of the finished image next to it.
 
-=== Deep-sky using dual-band with broadband stars (HOO)
+=== Deep-sky with dual-band (HOO)
 
 A dual-band filter (Ha + OIII, e.g. Optolong L-eXtreme) on the color camera, plus a
 broadband set (e.g. L-Pro) of the same target for natural star colors:
@@ -322,19 +382,69 @@ deconvolution is wasted on it: its stars are removed.
 
 See also: <<crop>>, <<gradient-removal>>, <<noise-reduction-and-deconvolution>>.
 
-==== 4. Stretch and finish (by hand)
+==== 4. Stretch into palettes
 
-In Siril, stretch `+IC1805_HOO_starless.fit+`, then add the stars from
-`+IC1805_broadband_starmask.fit+` with Star Recomposition.
+[source,sh]
+----
+astro-palette ~/Astro/IC1805
+----
 
-==== 5. Export
+Composed while linear, the HOO image keeps Ha's and OIII's real ratio, and on Ha-bright
+targets such as IC 1805 or NGC 281 a single stretch leaves it red nearly everywhere. This
+splits `+IC1805_HOO_starless.fit+` back into Ha and OIII, stretches each to the same background
+level (`+--bg+`, 10% by default), brightens OIII's signal (`+--oiii-boost+`) and composes the
+stretched channels with PixelMath in three palettes:
+
+* `+hoo+`: R = Ha, G = B = OIII, red and teal
+* `+dynamic+`: Foraxx dynamic HOO; green blends Ha and OIII by where OIII is strong
+* `+sho+`: a synthetic Hubble-palette look, green = 0.7 × Ha + 0.3 × OIII (`+--sho-green+`), so
+Ha-only areas are gold and OIII areas blue. Dual-band data has no SII; this only imitates
+the colors.
+
+Each goes to `+IC1805_HOO_starless_<palette>.fit+`, already stretched, with a JPEG preview
+beside it. OIII is the noisy channel, especially with little integration time:
+`+--oiii-denoise+` runs Siril's noise reduction on it alone before its stretch, and a lower
+`+--oiii-boost+` keeps its noise down.
+
+To stretch the channels yourself (GHS, protected highlights) instead of with autostretch,
+run it in two halves:
+
+[source,sh]
+----
+astro-palette --split --oiii-denoise ~/Astro/IC1805
+----
+
+This writes the linear channels, `+IC1805_HOO_starless_Ha.fit+` and `+IC1805_HOO_starless_OIII.fit+`.
+In Siril, stretch each one and save it beside its source as `+IC1805_HOO_starless_Ha_stretched.fit+`
+and `+IC1805_HOO_starless_OIII_stretched.fit+`. Give the two the same background level (e.g. 10%), so
+the sky stays neutral, and stretch OIII as hard as its noise allows. Then:
+
+[source,sh]
+----
+astro-palette --combine ~/Astro/IC1805
+----
+
+This composes the palettes from the stretched channels as they are, with no further stretch or
+OIII boost, into the same `+IC1805_HOO_starless_<palette>.fit+` files.
+
+==== 5. Add the stars (by hand)
+
+In Siril, open the palette you like and add the stars from `+IC1805_broadband_starmask.fit+`
+with Star Recomposition. The starless image is already stretched, so stretch only the stars
+there. Save the result as `+IC1805_HOO_final.fit+`.
+
+To stretch the HOO image yourself instead, skip `+astro-palette+` and stretch
+`+IC1805_HOO_starless.fit+` in Siril before Star Recomposition, unlinked, so OIII isn't held
+to Ha's level.
+
+==== 6. Export
 
 [source,sh]
 ----
 astro-export ~/Astro/IC1805-processed/HOO/IC1805_HOO_final.fit
 ----
 
-=== HDR: several exposure lengths (bright cores)
+=== Deep-sky HDR (bright cores)
 
 For a target whose core is far brighter than its faint outer parts, such as M42: the
 same target shot at several exposure lengths (e.g. 60 s, 10 s, 2 s and 0.5 s subs),
@@ -386,7 +496,7 @@ As for any deep-sky stack; outputs are named `+M42_broadband_HDR_*+`. The backgr
 darker than in a single stack, so stretch in stages (e.g. Generalised Hyperbolic Stretch)
 rather than with one autostretch.
 
-=== HDR with dual-band (HOO)
+=== Deep-sky HDR with dual-band (HOO)
 
 The same with dual-band data (L-eXtreme), several exposure lengths mixed in
 `+~/Astro/M42/dualband/<night>/Light+`, e.g. 180 s, 30 s and 5 s subs, with darks at each.
@@ -1185,6 +1295,80 @@ Examples:
       ~/Astro/M33-processed/broadband
   astro-linear --from bg --graxpert-bg 0.2 ~/Astro/IC1805-processed/HOO
   astro-linear -c 0 --no-color --no-starnet --dehalo ~/Astro/Saturn-moons-processed/none/result_2026-11-09-1.0s_120s.fit
+----
+
+=== astro-palette
+
+[source,text]
+----
+astro-palette: stretch a starless HOO image's Ha and OIII separately, then
+compose it in one or more color palettes with Siril.
+
+  astro-palette [options] [DIR | STARLESS.fit]
+
+DIR is a target, its -processed folder or its HOO folder, and defaults to the
+current folder. The newest <name>_starless.fit in <target>-processed/HOO (from
+astro-hoo, then astro-linear) is used, unless a starless file is given.
+
+A HOO image composed while linear keeps Ha's and OIII's real ratio, and on
+Ha-bright targets (IC 1805, NGC 281) that's red nearly everywhere, whatever the
+stretch. This splits the starless image back into Ha (red) and OIII (green) and
+stretches each to the same background level, so OIII's faint signal gets as much
+stretch as it needs. OIII's signal (not its background) can then be brightened
+further with --oiii-boost. The stretched channels are composed with PixelMath into:
+
+  hoo      R = Ha, G = B = OIII: red and teal
+  dynamic  Foraxx dynamic HOO: G blends Ha and OIII by where OIII is strong,
+           so Ha-only areas run red to gold and OIII areas teal
+  sho      a synthetic Hubble-palette look: G = W x Ha + (1 - W) x OIII
+           (--sho-green W), so Ha-only areas are gold and OIII areas blue.
+           There's no real SII in dual-band data; this only imitates the colors.
+
+Output goes next to the starless image, all of it already stretched:
+  <name>_starless_<palette>.fit          e.g. IC1805_HOO_starless_dynamic.fit
+  <name>_starless_<palette>_preview.jpg
+Next: in Siril, open the palette you like and add the stars from the broadband
+star mask with Star Recomposition (stretch only the stars there; this image is
+already stretched), then save as <name>_final.fit for astro-export.
+
+To stretch the channels yourself (GHS and so on) instead of with autostretch, run
+it in two halves:
+  astro-palette --split DIR     writes the linear channels next to the starless image:
+                                  <name>_starless_Ha.fit, <name>_starless_OIII.fit
+                                (OIII denoised first with --oiii-denoise)
+  (in Siril, stretch each and save it beside its source as
+   <name>_starless_Ha_stretched.fit and <name>_starless_OIII_stretched.fit,
+   .fit or .fits; give them the same background level, so neutral sky stays neutral)
+  astro-palette --combine DIR   composes the palettes from the stretched channels,
+                                as they are (no stretch, no OIII boost)
+
+Siril is run headless via siril-cli; the org.siril.Siril flatpak is used if
+siril-cli is not on PATH. Set SIRIL_CLI to override, e.g. SIRIL_CLI="siril-cli".
+
+Options:
+      --split           only write the linear Ha and OIII channels, to stretch by hand
+      --combine         compose the palettes from the hand-stretched channels
+  -p, --palettes LIST   comma-separated palettes to make (default hoo,dynamic,sho)
+  -b, --bg PCT          background level both channels are stretched to, as a
+                        percentage (default 10)
+      --oiii-boost N    brighten OIII's signal above the background, 0 (none) to
+                        1 (strong); default 0.3
+      --oiii-denoise [MOD]
+                        Siril noise reduction on OIII before its stretch; MOD 0-1
+                        is the strength blended in (default 0.6 when given
+                        without a value). OIII is the noisier channel
+      --sho-green W     share of Ha in the sho palette's green, 0-1 (default 0.7;
+                        lower is redder-orange, higher is yellower)
+      --keep            keep the work folder (palette-work) with the stretched channels
+  -n, --dry-run         print the Siril script, run nothing
+  -h, --help            show this help
+
+Examples:
+  astro-palette ~/Astro/IC1805
+  astro-palette --oiii-boost 0.5 --oiii-denoise ~/Astro/NGC281-processed/HOO
+  astro-palette -p sho --sho-green 0.8 --bg 12 ~/Astro/IC1805
+  astro-palette --split --oiii-denoise ~/Astro/IC1805
+  astro-palette --combine ~/Astro/IC1805
 ----
 
 === astro-export

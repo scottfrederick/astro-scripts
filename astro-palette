@@ -1,0 +1,309 @@
+#!/usr/bin/env bash
+#
+# astro-palette: stretch a starless HOO image's Ha and OIII separately, then
+# compose it in one or more color palettes with Siril.
+#
+#   astro-palette [options] [DIR | STARLESS.fit]
+#
+# DIR is a target, its -processed folder or its HOO folder, and defaults to the
+# current folder. The newest <name>_starless.fit in <target>-processed/HOO (from
+# astro-hoo, then astro-linear) is used, unless a starless file is given.
+#
+# A HOO image composed while linear keeps Ha's and OIII's real ratio, and on
+# Ha-bright targets (IC 1805, NGC 281) that's red nearly everywhere, whatever the
+# stretch. This splits the starless image back into Ha (red) and OIII (green) and
+# stretches each to the same background level, so OIII's faint signal gets as much
+# stretch as it needs. OIII's signal (not its background) can then be brightened
+# further with --oiii-boost. The stretched channels are composed with PixelMath into:
+#
+#   hoo      R = Ha, G = B = OIII: red and teal
+#   dynamic  Foraxx dynamic HOO: G blends Ha and OIII by where OIII is strong,
+#            so Ha-only areas run red to gold and OIII areas teal
+#   sho      a synthetic Hubble-palette look: G = W x Ha + (1 - W) x OIII
+#            (--sho-green W), so Ha-only areas are gold and OIII areas blue.
+#            There's no real SII in dual-band data; this only imitates the colors.
+#
+# Output goes next to the starless image, all of it already stretched:
+#   <name>_starless_<palette>.fit          e.g. IC1805_HOO_starless_dynamic.fit
+#   <name>_starless_<palette>_preview.jpg
+# Next: in Siril, open the palette you like and add the stars from the broadband
+# star mask with Star Recomposition (stretch only the stars there; this image is
+# already stretched), then save as <name>_final.fit for astro-export.
+#
+# To stretch the channels yourself (GHS and so on) instead of with autostretch, run
+# it in two halves:
+#   astro-palette --split DIR     writes the linear channels next to the starless image:
+#                                   <name>_starless_Ha.fit, <name>_starless_OIII.fit
+#                                 (OIII denoised first with --oiii-denoise)
+#   (in Siril, stretch each and save it beside its source as
+#    <name>_starless_Ha_stretched.fit and <name>_starless_OIII_stretched.fit,
+#    .fit or .fits; give them the same background level, so neutral sky stays neutral)
+#   astro-palette --combine DIR   composes the palettes from the stretched channels,
+#                                 as they are (no stretch, no OIII boost)
+#
+# Siril is run headless via siril-cli; the org.siril.Siril flatpak is used if
+# siril-cli is not on PATH. Set SIRIL_CLI to override, e.g. SIRIL_CLI="siril-cli".
+#
+# Options:
+#       --split           only write the linear Ha and OIII channels, to stretch by hand
+#       --combine         compose the palettes from the hand-stretched channels
+#   -p, --palettes LIST   comma-separated palettes to make (default hoo,dynamic,sho)
+#   -b, --bg PCT          background level both channels are stretched to, as a
+#                         percentage (default 10)
+#       --oiii-boost N    brighten OIII's signal above the background, 0 (none) to
+#                         1 (strong); default 0.3
+#       --oiii-denoise [MOD]
+#                         Siril noise reduction on OIII before its stretch; MOD 0-1
+#                         is the strength blended in (default 0.6 when given
+#                         without a value). OIII is the noisier channel
+#       --sho-green W     share of Ha in the sho palette's green, 0-1 (default 0.7;
+#                         lower is redder-orange, higher is yellower)
+#       --keep            keep the work folder (palette-work) with the stretched channels
+#   -n, --dry-run         print the Siril script, run nothing
+#   -h, --help            show this help
+#
+# Examples:
+#   astro-palette ~/Astro/IC1805
+#   astro-palette --oiii-boost 0.5 --oiii-denoise ~/Astro/NGC281-processed/HOO
+#   astro-palette -p sho --sho-green 0.8 --bg 12 ~/Astro/IC1805
+#   astro-palette --split --oiii-denoise ~/Astro/IC1805
+#   astro-palette --combine ~/Astro/IC1805
+
+set -euo pipefail
+shopt -s nullglob
+
+mode=auto        # auto: stretch and compose; split; combine
+palettes="hoo,dynamic,sho"
+pal_set=0
+bg_pct=10
+boost=0.3
+stretch_set=0    # --bg or --oiii-boost given
+oiii_denoise=""
+sho_green=0.7
+keep=0
+dry_run=0
+input=""
+
+usage() { sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; }
+die()   { echo "error: $*" >&2; exit 1; }
+# is_frac X: a number from 0 to 1
+is_frac() { [[ "$1" =~ ^[0-9]*\.?[0-9]+$ ]] && awk -v v="$1" 'BEGIN { exit !(v >= 0 && v <= 1) }'; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --split|--combine)
+      [[ $mode == auto ]] || die "use --split or --combine, not both"
+      mode="${1#--}"; shift ;;
+    -p|--palettes)  palettes="$2"; pal_set=1; shift 2 ;;
+    -b|--bg)        bg_pct="$2"; stretch_set=1; shift 2 ;;
+    --oiii-boost)   boost="$2"; stretch_set=1; shift 2 ;;
+    --oiii-denoise)
+      if [[ $# -gt 1 ]] && is_frac "$2"; then oiii_denoise="$2"; shift 2
+      else oiii_denoise=0.6; shift; fi ;;
+    --sho-green)    sho_green="$2"; shift 2 ;;
+    --keep)         keep=1; shift ;;
+    -n|--dry-run)   dry_run=1; shift ;;
+    -h|--help)      usage; exit 0 ;;
+    -*)             echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+    *)              input="$1"; shift ;;
+  esac
+done
+
+[[ "$bg_pct" =~ ^[0-9]*\.?[0-9]+$ ]] && awk -v v="$bg_pct" 'BEGIN { exit !(v > 0 && v < 50) }' \
+  || die "--bg must be a percentage above 0 and below 50"
+is_frac "$boost" || die "--oiii-boost must be between 0 and 1"
+is_frac "$sho_green" || die "--sho-green must be between 0 and 1"
+IFS=, read -r -a pal_list <<< "$palettes"
+[[ ${#pal_list[@]} -gt 0 ]] || die "--palettes is empty"
+for p in "${pal_list[@]}"; do
+  [[ "$p" == hoo || "$p" == dynamic || "$p" == sho ]] || die "unknown palette: $p (hoo, dynamic or sho)"
+done
+[[ $mode == auto || $stretch_set -eq 0 ]] \
+  || die "--bg and --oiii-boost set the automatic stretch; with --$mode the channels are stretched by hand"
+[[ $mode != combine || -z "$oiii_denoise" ]] \
+  || die "--oiii-denoise works on the linear OIII: use it with --split (or without either)"
+[[ $mode != split || $pal_set -eq 0 ]] || die "--palettes is for --combine; --split only writes the channels"
+
+# ---------------------------------------------------------------- find the starless image
+
+input="${input:-.}"
+if [[ -f "$input" ]]; then
+  dir="$(cd "$(dirname "$input")" && pwd)"
+  starless="$dir/$(basename "$input")"
+else
+  [[ -d "$input" ]] || die "not found: $input"
+  dir="$(cd "$input" && pwd)"
+  if [[ "$(basename "$dir")" != HOO ]]; then
+    if [[ "$dir" == *-processed ]]; then dir="$dir/HOO"
+    elif [[ "$(dirname "$dir")" == *-processed ]]; then dir="$(dirname "$dir")/HOO"   # a filter folder
+    else dir="$dir-processed/HOO"; fi                                                # the target's source
+  fi
+  [[ -d "$dir" ]] || die "$dir not found (run astro-hoo, then astro-linear on it)"
+  cands=(); for f in "$dir"/*_starless.fit; do
+    case "$(basename "$f")" in starless_*|*_strict_starless.fit) continue ;; esac
+    cands+=("$f")
+  done
+  [[ ${#cands[@]} -gt 0 ]] || die "no <name>_starless.fit in $dir (run astro-linear $dir)"
+  starless="$(ls -t -- "${cands[@]}" | head -n1)"
+fi
+[[ "$dir" != *" "* ]] || die "path contains a space, which Siril scripts can't handle: $dir"
+name="$(basename "$starless" .fit)"
+name="${name//./_}"   # Siril reads anything after a dot as an extension
+
+bg="$(awk -v p="$bg_pct" 'BEGIN { printf "%.4f", p / 100 }')"
+# --oiii-boost 0-1 -> MTF midtone 0.5 (no change) down to 0.1 (strong)
+mid="$(awk -v b="$boost" 'BEGIN { printf "%.4f", 0.5 - 0.4 * b }')"
+w="$sho_green"
+w1="$(awk -v w="$w" 'BEGIN { printf "%.4f", 1 - w }')"
+
+# stretched FILE-STEM: the hand-stretched channel saved from Siril (.fit or .fits)
+stretched() {
+  local f
+  for f in "$dir/$1.fit" "$dir/$1.fits"; do [[ -f "$f" ]] && { echo "$f"; return; }; done
+  return 0
+}
+ha_st=""; oiii_st=""
+if [[ $mode == combine ]]; then
+  ha_st="$(stretched "${name}_Ha_stretched")"
+  oiii_st="$(stretched "${name}_OIII_stretched")"
+  [[ -n "$ha_st" && -n "$oiii_st" ]] || die "missing ${name}_Ha_stretched.fit and/or ${name}_OIII_stretched.fit in $dir
+       (run astro-palette --split, stretch both channels in Siril and save them under those names)"
+  for f in "$ha_st" "$oiii_st"; do
+    [[ "$f" -nt "$starless" ]] \
+      || echo "  WARNING: $(basename "$f") is older than $(basename "$starless"); rerun --split and restretch?" >&2
+  done
+fi
+
+echo "Starless: $starless"
+case $mode in
+  auto)
+    echo "Stretch:  both channels to a ${bg_pct}% background; OIII boost $boost${oiii_denoise:+, OIII denoise $oiii_denoise}"
+    echo "Palettes: ${pal_list[*]}"
+    echo "Output:   $dir/${name}_<palette>.fit" ;;
+  split)
+    echo "Split:    linear Ha and OIII${oiii_denoise:+ (OIII denoised $oiii_denoise)}"
+    echo "Output:   $dir/${name}_Ha.fit, ${name}_OIII.fit" ;;
+  combine)
+    echo "Ha:       $ha_st"
+    echo "OIII:     $oiii_st"
+    echo "Palettes: ${pal_list[*]} (from the stretched channels as they are)"
+    echo "Output:   $dir/${name}_<palette>.fit" ;;
+esac
+echo
+
+# ---------------------------------------------------------------- Siril script
+
+work="$dir/palette-work"
+ssf="$(cat <<EOF
+# Generated by astro-palette ($mode)
+requires 1.4.0
+setext fit
+set32bits
+cd $work
+EOF
+)"
+if [[ $mode != combine ]]; then
+  ssf+=$'\n'"load input"
+  ssf+=$'\n'"# R is Ha; G and B are both OIII (astro-hoo composes G = B = OIII)"
+  ssf+=$'\n'"split Ha OIII OIII_b"
+  if [[ -n "$oiii_denoise" ]]; then
+    ssf+=$'\n'"load OIII"
+    ssf+=$'\n'"denoise -mod=$oiii_denoise"
+    ssf+=$'\n'"save OIII"
+  fi
+fi
+if [[ $mode == auto ]]; then
+  ssf+=$'\n'"load Ha"
+  ssf+=$'\n'"autostretch -2.8 $bg"
+  ssf+=$'\n'"save Ha_s"
+  ssf+=$'\n'"load OIII"
+  ssf+=$'\n'"autostretch -2.8 $bg"
+  ssf+=$'\n'"save OIII_s"
+  if [[ "$mid" != 0.5000 ]]; then
+    ssf+=$'\n'"# brighten OIII above the background only, so both backgrounds stay at ${bg_pct}%"
+    ssf+=$'\n'"pm \"iif(\$OIII_s\$ < $bg, \$OIII_s\$, $bg + (1 - $bg) * mtf($mid, (\$OIII_s\$ - $bg) / (1 - $bg)))\""
+    ssf+=$'\n'"save OIII_s"
+  fi
+fi
+if [[ $mode != split ]]; then
+  for p in "${pal_list[@]}"; do
+    out="${name}_$p"
+    case "$p" in
+      hoo)
+        ssf+=$'\n'"rgbcomp Ha_s OIII_s OIII_s -out=$out -nosum" ;;
+      dynamic)
+        # Foraxx: G = (OH)^~(OH) x Ha + ~((OH)^~(OH)) x OIII, with OH = OIII x Ha and ~x = 1 - x
+        ssf+=$'\n'"pm \"(\$OIII_s\$ * \$Ha_s\$) ^ (1 - \$OIII_s\$ * \$Ha_s\$) * \$Ha_s\$ + (1 - (\$OIII_s\$ * \$Ha_s\$) ^ (1 - \$OIII_s\$ * \$Ha_s\$)) * \$OIII_s\$\""
+        ssf+=$'\n'"save G_dynamic"
+        ssf+=$'\n'"rgbcomp Ha_s G_dynamic OIII_s -out=$out -nosum" ;;
+      sho)
+        ssf+=$'\n'"pm \"$w * \$Ha_s\$ + $w1 * \$OIII_s\$\""
+        ssf+=$'\n'"save G_sho"
+        ssf+=$'\n'"rgbcomp Ha_s G_sho OIII_s -out=$out -nosum" ;;
+    esac
+    ssf+=$'\n'"load $out"
+    ssf+=$'\n'"savejpg ${out}_preview 90"
+  done
+fi
+
+if [[ $dry_run -eq 1 ]]; then
+  echo "--- palette-$mode.ssf"; echo "$ssf"; echo
+  echo "Dry run: nothing written."
+  exit 0
+fi
+
+if [[ -n "${SIRIL_CLI:-}" ]]; then
+  read -r -a siril <<< "$SIRIL_CLI"
+elif command -v siril-cli >/dev/null 2>&1; then
+  siril=(siril-cli)
+elif command -v flatpak >/dev/null 2>&1; then
+  siril=(flatpak run --command=siril-cli org.siril.Siril)
+else
+  die "siril-cli not found (neither on PATH nor as the org.siril.Siril flatpak)."
+fi
+
+rm -rf "$work"
+mkdir -p "$work" "$dir/logs"
+# inputs are linked in under fixed names, so their own names can't confuse Siril
+if [[ $mode == combine ]]; then
+  ln -s "$ha_st" "$work/Ha_s.${ha_st##*.}"
+  ln -s "$oiii_st" "$work/OIII_s.${oiii_st##*.}"
+  # Siril loads by name with the setext extension; give .fits inputs a .fit name too
+  for c in Ha_s OIII_s; do [[ -e "$work/$c.fit" ]] || ln -s "$work/$c.fits" "$work/$c.fit"; done
+else
+  ln -s "$starless" "$work/input.fit"
+fi
+ssf_file="$dir/logs/palette-$mode.ssf"
+log="$dir/logs/palette-$mode-$(date +%Y%m%d-%H%M%S).log"
+printf '%s\n' "$ssf" > "$ssf_file"
+echo "Running Siril. Log: $log"
+if ! "${siril[@]}" -d "$work" -s "$ssf_file" > "$log" 2>&1; then
+  tail -n 20 "$log" >&2
+  die "Siril failed; see $log"
+fi
+
+echo
+echo "Done. In $dir:"
+if [[ $mode == split ]]; then
+  for c in Ha OIII; do
+    [[ -f "$work/$c.fit" ]] || die "Siril finished but $c.fit is missing; see $log"
+    mv -f "$work/$c.fit" "$dir/${name}_$c.fit"
+    echo "  ${name}_$c.fit  (linear)"
+  done
+  [[ $keep -eq 1 ]] || rm -rf "$work"
+  echo
+  echo "Next: in Siril, stretch each channel (give both the same background level) and"
+  echo "save them beside the originals as ${name}_Ha_stretched.fit and"
+  echo "${name}_OIII_stretched.fit, then run: astro-palette --combine $dir"
+  exit 0
+fi
+for p in "${pal_list[@]}"; do
+  out="${name}_$p"
+  [[ -f "$work/$out.fit" ]] || die "Siril finished but $out.fit is missing; see $log"
+  mv -f "$work/$out.fit" "$work/${out}_preview.jpg" "$dir/"
+  echo "  $out.fit  (${out}_preview.jpg)"
+done
+[[ $keep -eq 1 ]] || rm -rf "$work"
+echo
+echo "Compare the previews, then in Siril add the stars to the one you like with Star"
+echo "Recomposition (it's already stretched: stretch only the star mask there)."
