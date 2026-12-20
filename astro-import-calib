@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+#
+# astro-import-calib: copy dark and bias frames off the ASIAIR card into the
+# calibration library that astro-preprocess matches against.
+#
+#   astro-import-calib [options]
+#
+# The ASIAIR keeps calibration frames in Autorun/Dark, Autorun/Bias (and
+# Plan/Dark, Plan/Bias) with no grouping of its own. astro-preprocess expects a
+# library (default ~/Astro/Calibration) of one set per folder, where every
+# frame in a folder shares its exposure, gain, offset, binning and cooler
+# setpoint. This reads each frame's FITS header, groups the frames into sets,
+# and copies each set into its own folder:
+#   darks -> Dark-<exposure>-<gain>-<setpoint>, e.g. Dark-300s-100-14F
+#   biases -> Bias (a single set; exposure and temperature don't matter for it)
+# The setpoint in a dark folder's name is SET-TEMP in degrees Fahrenheit
+# (14F = -10 C, minus23f = -23 C), matching the existing library.
+#
+# Frames are placed by their real header values, not their file names, so a set
+# only ever holds frames that truly match. Thumbnails (<name>_thn.jpg) are
+# carried alongside their frames. Copies are made with rsync, skipping files
+# already present, so a run is safe to repeat.
+#
+# The card is found like astro-import: an ASIAIR-labelled volume (any case)
+# under /run/media/$USER, /media/$USER, /media, /mnt or /Volumes, holding the
+# Plan/Autorun folders directly or in an ASIAIR subfolder. Override with --card
+# or the ASIAIR_CARD environment variable.
+#
+# Options:
+#   --card DIR        the ASIAIR card (the folder holding Plan and Autorun)
+#   --calib DIR       the calibration library (default ~/Astro/Calibration)
+#   --darks-only      import darks only, skip biases
+#   --bias-only       import biases only, skip darks
+#   -n, --dry-run     show the sets that would be copied, copy nothing
+#   -f, --force       recopy frames already in the library
+#   -h, --help        this help
+#
+# Examples:
+#   astro-import-calib -n              # see what sets are on the card
+#   astro-import-calib                 # import every dark and bias set
+#   astro-import-calib --darks-only
+#   astro-import-calib --card /run/media/me/asiair --calib ~/Astro/Calibration
+
+import argparse
+import os
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+
+def die(msg):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def read_header(path):
+    """Minimal FITS primary-header reader: {KEY: value} for the keys we use."""
+    want = {"IMAGETYP", "EXPTIME", "GAIN", "OFFSET", "XBINNING", "SET-TEMP"}
+    hdr = {}
+    with open(path, "rb") as fp:
+        while True:
+            block = fp.read(2880)
+            if not block:
+                break
+            done = False
+            for i in range(0, len(block), 80):
+                card = block[i:i + 80].decode("ascii", "replace")
+                key = card[:8].strip()
+                if key == "END":
+                    done = True
+                    break
+                if key in want and card[8:10] == "= ":
+                    hdr[key] = card[10:].split("/")[0].strip().strip("'").strip()
+            if done:
+                break
+    return hdr
+
+
+def exp_tag(exptime):
+    """300.0 -> '300s', 0.5 -> '0.5s', 0.001 -> '1ms' (ASIAIR-style)."""
+    secs = float(exptime)
+    if secs < 1:
+        ms = round(secs * 1000)
+        return f"{ms}ms"
+    # whole seconds without a trailing .0, else keep the decimal
+    return (f"{secs:g}") + "s"
+
+
+def temp_tag(set_temp):
+    """SET-TEMP in C -> Fahrenheit folder suffix: -10 -> '14F', -23 -> 'minus23f'."""
+    f = round(float(set_temp) * 9 / 5 + 32)
+    return f"minus{abs(f)}f" if f < 0 else f"{f}F"
+
+
+def find_card(explicit):
+    """Resolve the ASIAIR card: --card, then $ASIAIR_CARD, then auto-discovery."""
+    def card_root(d):
+        d = Path(d)
+        if (d / "Plan").is_dir() or (d / "Autorun").is_dir():
+            return d
+        if (d / "ASIAIR" / "Plan").is_dir() or (d / "ASIAIR" / "Autorun").is_dir():
+            return d / "ASIAIR"
+        return None
+
+    cand = explicit or os.environ.get("ASIAIR_CARD")
+    if cand:
+        root = card_root(cand)
+        if not root:
+            die(f"{cand} has no Plan or Autorun folder (nor an ASIAIR subfolder "
+                "with them); is it an ASIAIR card? (pass --card or set ASIAIR_CARD)")
+        return root
+
+    user = os.environ.get("USER", "")
+    found = []
+    for root in (f"/run/media/{user}", f"/media/{user}", "/media", "/mnt", "/Volumes"):
+        rp = Path(root)
+        if not rp.is_dir():
+            continue
+        for v in rp.iterdir():
+            if v.is_dir() and v.name.lower() == "asiair":
+                r = card_root(v)
+                if r:
+                    found.append(r)
+    if not found:
+        die(f"no ASIAIR card found; pass --card DIR or set ASIAIR_CARD (looked "
+            f"under /run/media/{user}, /media/{user}, /media, /mnt, /Volumes)")
+    if len(found) > 1:
+        die("found more than one ASIAIR card (" +
+            " ".join(str(f) for f in found) + "); pick one with --card")
+    return found[0]
+
+
+def collect(card, imagetyp):
+    """Every <type>.fit on the card (Autorun and Plan), with its header."""
+    frames = []
+    for sub in ("Autorun", "Plan"):
+        d = card / sub / imagetyp
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob(f"{imagetyp}_*.fit")):
+            hdr = read_header(f)
+            if hdr.get("IMAGETYP", "").strip() == imagetyp:
+                frames.append((f, hdr))
+    return frames
+
+
+def dark_set_name(hdr):
+    return f"Dark-{exp_tag(hdr['EXPTIME'])}-{hdr['GAIN']}-{temp_tag(hdr['SET-TEMP'])}"
+
+
+def group_darks(frames):
+    """Group darks by (exposure, gain, offset, binning, setpoint) -> folder name."""
+    sets = defaultdict(list)
+    for f, hdr in frames:
+        key = (hdr.get("EXPTIME"), hdr.get("GAIN"), hdr.get("OFFSET"),
+               hdr.get("XBINNING"), hdr.get("SET-TEMP"))
+        if None in key:
+            print(f"  skipping {f.name}: missing a header key", file=sys.stderr)
+            continue
+        sets[dark_set_name(hdr)].append(f)
+    return sets
+
+
+def rsync_set(files, destdir, force, dry_run):
+    """Copy files (and their thumbnails) into destdir, skipping ones present."""
+    srcs = []
+    for f in files:
+        srcs.append(str(f))
+        thumb = f.with_name(f.stem + "_thn.jpg")
+        if thumb.exists():
+            srcs.append(str(thumb))
+    if dry_run:
+        return
+    destdir.mkdir(parents=True, exist_ok=True)
+    opts = ["-a", "--info=progress2"]
+    if not force:
+        opts.append("--ignore-existing")
+    subprocess.run(["rsync", *opts, *srcs, str(destdir) + "/"], check=True)
+
+
+def main():
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument("--card")
+    p.add_argument("--calib", default=str(Path.home() / "Astro" / "Calibration"))
+    p.add_argument("--darks-only", action="store_true")
+    p.add_argument("--bias-only", action="store_true")
+    p.add_argument("-n", "--dry-run", action="store_true")
+    p.add_argument("-f", "--force", action="store_true")
+    p.add_argument("-h", "--help", action="store_true")
+    args = p.parse_args()
+
+    if args.help:
+        # print the header comment block, like the bash scripts' usage()
+        for line in Path(__file__).read_text().splitlines()[1:]:
+            if not line.startswith("#"):
+                break
+            print(line[2:] if line.startswith("# ") else line[1:])
+        return
+    if args.darks_only and args.bias_only:
+        die("--darks-only and --bias-only can't be used together")
+
+    card = find_card(args.card)
+    calib = Path(args.calib)
+    print(f"Card:    {card}")
+    print(f"Library: {calib}")
+
+    did_darks = not args.bias_only
+    did_bias = not args.darks_only
+
+    if did_darks:
+        darks = collect(card, "Dark")
+        sets = group_darks(darks)
+        if not sets:
+            print("Darks:   none on the card")
+        else:
+            for name in sorted(sets):
+                files = sets[name]
+                thumbs = sum(1 for f in files
+                             if f.with_name(f.stem + "_thn.jpg").exists())
+                print(f"Darks:   {len(files):3d} -> {name}"
+                      f"  ({thumbs} thumbnails)")
+                rsync_set(files, calib / name, args.force, args.dry_run)
+
+    if did_bias:
+        biases = collect(card, "Bias")
+        if not biases:
+            print("Biases:  none on the card")
+        else:
+            gains = {hdr.get("GAIN") for _, hdr in biases}
+            if len(gains) > 1:
+                print(f"  WARNING: biases span gains {sorted(gains)}; they all "
+                      "go into one Bias set", file=sys.stderr)
+            files = [f for f, _ in biases]
+            thumbs = sum(1 for f in files
+                         if f.with_name(f.stem + "_thn.jpg").exists())
+            print(f"Biases:  {len(files):3d} -> Bias  ({thumbs} thumbnails)")
+            rsync_set(files, calib / "Bias", args.force, args.dry_run)
+
+    if args.dry_run:
+        print("(dry run; nothing copied)")
+
+
+if __name__ == "__main__":
+    main()
