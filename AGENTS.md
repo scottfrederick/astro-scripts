@@ -14,6 +14,17 @@ Two families: `planet-*` (lucky-imaging planetary) and `astro-*` (deep-sky
 preprocessing, linear processing, HOO, HDR, export). There is no build step and
 no test suite; the scripts are run directly against image files on disk.
 
+`analysis/` is a self-contained subproject with its own `README.adoc`:
+`star_shape_analysis.py` scores light frames for star clarity (FWHM) and
+tracking-error streaking, and critically separates the two via position-angle
+concentration (aligned elongation = tracking/guiding; random = optics/seeing).
+This overlaps with but is distinct from `astro-measure`, which reports FWHM and
+moonlit state for the preprocessing pipeline; `analysis/` is the deeper
+sub-culling diagnostic. Run it through the `run_analysis.sh` wrapper, not the
+raw Python — the wrapper activates the venv and fixes `LD_LIBRARY_PATH` for
+numpy/scipy on NixOS. See `analysis/README.adoc` for metrics and culling
+thresholds.
+
 ## The central concept: a session
 
 A **session** is one night's imaging of one target. It is the unit everything
