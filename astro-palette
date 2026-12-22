@@ -9,12 +9,15 @@
 # current folder. The newest <name>_starless.fit in <target>-processed/HOO (from
 # astro-hoo, then astro-linear) is used, unless a starless file is given.
 #
-# A HOO image composed while linear keeps Ha's and OIII's real ratio, and on
-# Ha-bright targets (IC 1805, NGC 281) that's red nearly everywhere, whatever the
-# stretch. This splits the starless image back into Ha (red) and OIII (green) and
-# stretches each to the same background level, so OIII's faint signal gets as much
-# stretch as it needs. OIII's signal (not its background) can then be brightened
-# further with --oiii-boost. The stretched channels are composed with PixelMath into:
+# This splits the starless image back into Ha (red) and OIII (green/blue) and
+# stretches them. Ha is autostretched; by default OIII is given Ha's *same*
+# transfer, so it keeps its true brightness relative to Ha. On Ha-bright targets
+# (IC 1805, NGC 281) that keeps the nebula red, with teal only where OIII is
+# genuinely strong. --oiii-boost then lifts OIII's signal above the background if
+# you want more teal. For OIII-rich targets (planetary nebulae, the Veil, where
+# OIII is a co-equal signal), --oiii-equalize instead stretches OIII to its own
+# background so its faint signal gets as much stretch as Ha's. The stretched
+# channels are composed with PixelMath into:
 #
 #   hoo      R = Ha, G = B = OIII: red and teal
 #   dynamic  Foraxx dynamic HOO: G blends Ha and OIII by where OIII is strong,
@@ -48,10 +51,13 @@
 #       --split           only write the linear Ha and OIII channels, to stretch by hand
 #       --combine         compose the palettes from the hand-stretched channels
 #   -p, --palettes LIST   comma-separated palettes to make (default hoo,dynamic,sho)
-#   -b, --bg PCT          background level both channels are stretched to, as a
-#                         percentage (default 10)
+#   -b, --bg PCT          background level Ha is stretched to (and OIII too, with
+#                         --oiii-equalize), as a percentage (default 10)
+#       --oiii-equalize   stretch OIII to its own background instead of keeping
+#                         Ha's transfer, for OIII-rich targets (brings OIII up to
+#                         co-equal with Ha; grays Ha-dominated ones)
 #       --oiii-boost N    brighten OIII's signal above the background, 0 (none) to
-#                         1 (strong); default 0.3
+#                         1 (strong); default 0 (0.3 with --oiii-equalize)
 #       --oiii-denoise [MOD]
 #                         Siril noise reduction on OIII before its stretch; MOD 0-1
 #                         is the strength blended in (default 0.6 when given
@@ -64,7 +70,9 @@
 #
 # Examples:
 #   astro-palette ~/Astro/IC1805
-#   astro-palette --oiii-boost 0.5 --oiii-denoise ~/Astro/NGC281-processed/HOO
+#   astro-palette --oiii-denoise ~/Astro/NGC281            (ratio-preserving default)
+#   astro-palette --oiii-boost 0.2 --oiii-denoise ~/Astro/NGC281   (a little more teal)
+#   astro-palette --oiii-equalize --oiii-denoise ~/Astro/Veil      (OIII-rich target)
 #   astro-palette -p sho --sho-green 0.8 --bg 12 ~/Astro/IC1805
 #   astro-palette --split --oiii-denoise ~/Astro/IC1805
 #   astro-palette --combine ~/Astro/IC1805
@@ -76,7 +84,9 @@ mode=auto        # auto: stretch and compose; split; combine
 palettes="hoo,dynamic,sho"
 pal_set=0
 bg_pct=10
-boost=0.3
+equalize=0       # --oiii-equalize: stretch OIII to its own background (old behavior)
+boost=""         # --oiii-boost; default depends on mode (0 ratio-preserving, 0.3 equalize)
+boost_set=0
 stretch_set=0    # --bg or --oiii-boost given
 oiii_denoise=""
 sho_green=0.7
@@ -96,7 +106,8 @@ while [[ $# -gt 0 ]]; do
       mode="${1#--}"; shift ;;
     -p|--palettes)  palettes="$2"; pal_set=1; shift 2 ;;
     -b|--bg)        bg_pct="$2"; stretch_set=1; shift 2 ;;
-    --oiii-boost)   boost="$2"; stretch_set=1; shift 2 ;;
+    --oiii-boost)   boost="$2"; boost_set=1; stretch_set=1; shift 2 ;;
+    --oiii-equalize) equalize=1; stretch_set=1; shift ;;
     --oiii-denoise)
       if [[ $# -gt 1 ]] && is_frac "$2"; then oiii_denoise="$2"; shift 2
       else oiii_denoise=0.6; shift; fi ;;
@@ -111,6 +122,10 @@ done
 
 [[ "$bg_pct" =~ ^[0-9]*\.?[0-9]+$ ]] && awk -v v="$bg_pct" 'BEGIN { exit !(v > 0 && v < 50) }' \
   || die "--bg must be a percentage above 0 and below 50"
+# OIII boost default depends on the stretch: in the default ratio-preserving mode
+# OIII keeps its true (lower) level, so no boost unless asked; --oiii-equalize
+# restores the old 0.3.
+[[ $boost_set -eq 1 ]] || boost=$([[ $equalize -eq 1 ]] && echo 0.3 || echo 0)
 is_frac "$boost" || die "--oiii-boost must be between 0 and 1"
 is_frac "$sho_green" || die "--sho-green must be between 0 and 1"
 IFS=, read -r -a pal_list <<< "$palettes"
@@ -119,7 +134,7 @@ for p in "${pal_list[@]}"; do
   [[ "$p" == hoo || "$p" == dynamic || "$p" == sho ]] || die "unknown palette: $p (hoo, dynamic or sho)"
 done
 [[ $mode == auto || $stretch_set -eq 0 ]] \
-  || die "--bg and --oiii-boost set the automatic stretch; with --$mode the channels are stretched by hand"
+  || die "--bg, --oiii-boost and --oiii-equalize set the automatic stretch; with --$mode the channels are stretched by hand"
 [[ $mode != combine || -z "$oiii_denoise" ]] \
   || die "--oiii-denoise works on the linear OIII: use it with --split (or without either)"
 [[ $mode != split || $pal_set -eq 0 ]] || die "--palettes is for --combine; --split only writes the channels"
@@ -177,7 +192,11 @@ fi
 echo "Starless: $starless"
 case $mode in
   auto)
-    echo "Stretch:  both channels to a ${bg_pct}% background; OIII boost $boost${oiii_denoise:+, OIII denoise $oiii_denoise}"
+    if [[ $equalize -eq 1 ]]; then
+      echo "Stretch:  Ha to ${bg_pct}% bg; OIII equalized to its own ${bg_pct}% bg; OIII boost $boost${oiii_denoise:+, OIII denoise $oiii_denoise}"
+    else
+      echo "Stretch:  Ha to ${bg_pct}% bg; OIII keeps Ha's transfer (ratio-preserving); OIII boost $boost${oiii_denoise:+, OIII denoise $oiii_denoise}"
+    fi
     echo "Palettes: ${pal_list[*]}"
     echo "Output:   $dir/${name}_<palette>.fit" ;;
   split)
@@ -194,7 +213,19 @@ echo
 # ---------------------------------------------------------------- Siril script
 
 work="$dir/palette-work"
-ssf="$(cat <<EOF
+
+# resolve the Siril command (used for the MTF-measuring pass too, below)
+if [[ -n "${SIRIL_CLI:-}" ]]; then
+  read -r -a siril <<< "$SIRIL_CLI"
+elif command -v siril-cli >/dev/null 2>&1; then
+  siril=(siril-cli)
+elif command -v flatpak >/dev/null 2>&1; then
+  siril=(flatpak run --command=siril-cli org.siril.Siril)
+else
+  die "siril-cli not found (neither on PATH nor as the org.siril.Siril flatpak)."
+fi
+
+ssf_header="$(cat <<EOF
 # Generated by astro-palette ($mode)
 requires 1.4.0
 setext fit
@@ -202,6 +233,7 @@ set32bits
 cd $work
 EOF
 )"
+ssf="$ssf_header"
 if [[ $mode != combine ]]; then
   ssf+=$'\n'"load input"
   ssf+=$'\n'"# R is Ha; G and B are both OIII (astro-hoo composes G = B = OIII)"
@@ -217,7 +249,16 @@ if [[ $mode == auto ]]; then
   ssf+=$'\n'"autostretch -2.8 $bg"
   ssf+=$'\n'"save Ha_s"
   ssf+=$'\n'"load OIII"
-  ssf+=$'\n'"autostretch -2.8 $bg"
+  if [[ $equalize -eq 1 ]]; then
+    # old behavior: stretch OIII to its own background (co-equal with Ha). Right
+    # for OIII-rich targets; grays Ha-dominated ones.
+    ssf+=$'\n'"autostretch -2.8 $bg"
+  else
+    # ratio-preserving (default): apply Ha's exact MTF to OIII, so OIII keeps its
+    # true (lower) brightness relative to Ha. MTF_LOW/MID/HIGH are filled in from
+    # the measuring pass before the script runs.
+    ssf+=$'\n'"mtf @MTF_LOW@ @MTF_MID@ @MTF_HIGH@"
+  fi
   ssf+=$'\n'"save OIII_s"
   if [[ "$mid" != 0.5000 ]]; then
     ssf+=$'\n'"# brighten OIII above the background only, so both backgrounds stay at ${bg_pct}%"
@@ -247,19 +288,14 @@ if [[ $mode != split ]]; then
 fi
 
 if [[ $dry_run -eq 1 ]]; then
-  echo "--- palette-$mode.ssf"; echo "$ssf"; echo
+  echo "--- palette-$mode.ssf"
+  dry_ssf="$ssf"
+  dry_ssf="${dry_ssf//@MTF_LOW@/<Ha_low>}"
+  dry_ssf="${dry_ssf//@MTF_MID@/<Ha_mid>}"
+  dry_ssf="${dry_ssf//@MTF_HIGH@/<Ha_high>}"
+  echo "$dry_ssf"; echo
   echo "Dry run: nothing written."
   exit 0
-fi
-
-if [[ -n "${SIRIL_CLI:-}" ]]; then
-  read -r -a siril <<< "$SIRIL_CLI"
-elif command -v siril-cli >/dev/null 2>&1; then
-  siril=(siril-cli)
-elif command -v flatpak >/dev/null 2>&1; then
-  siril=(flatpak run --command=siril-cli org.siril.Siril)
-else
-  die "siril-cli not found (neither on PATH nor as the org.siril.Siril flatpak)."
 fi
 
 rm -rf "$work"
@@ -273,6 +309,28 @@ if [[ $mode == combine ]]; then
 else
   ln -s "$starless" "$work/input.fit"
 fi
+
+# Ratio-preserving auto mode: a first Siril pass measures Ha's autostretch MTF so
+# the main script can apply that exact transfer to OIII (preserving the Ha:OIII
+# ratio). Siril logs the triple as "autostretch for channel 0: (low, mid, high)".
+if [[ $mode == auto && $equalize -eq 0 ]]; then
+  measure_ssf="$dir/logs/palette-measure.ssf"
+  measure_log="$dir/logs/palette-measure-$(date +%Y%m%d-%H%M%S).log"
+  printf '%s\n' "$ssf_header" > "$measure_ssf"
+  printf 'load input\nsplit Ha OIII OIII_b\nload Ha\nautostretch -2.8 %s\n' "$bg" >> "$measure_ssf"
+  echo "Measuring Ha's stretch (pass 1). Log: $measure_log"
+  if ! "${siril[@]}" -d "$work" -s "$measure_ssf" > "$measure_log" 2>&1; then
+    tail -n 20 "$measure_log" >&2
+    die "Siril failed measuring Ha's stretch; see $measure_log"
+  fi
+  mtf_triple="$(grep -oE 'autostretch for channel 0: \([0-9.]+, [0-9.]+, [0-9.]+\)' "$measure_log" | tail -1 | grep -oE '[0-9]+\.[0-9]+' | tr '\n' ' ')"
+  read -r m_lo m_mid m_hi <<< "$mtf_triple"
+  [[ -n "$m_lo" && -n "$m_mid" && -n "$m_hi" ]] \
+    || die "couldn't read Ha's stretch from Siril (see $measure_log); use --oiii-equalize or --split to stretch OIII another way"
+  ssf="${ssf//@MTF_LOW@/$m_lo}"; ssf="${ssf//@MTF_MID@/$m_mid}"; ssf="${ssf//@MTF_HIGH@/$m_hi}"
+  echo "  Ha MTF: $m_lo $m_mid $m_hi (applied to OIII)"
+fi
+
 ssf_file="$dir/logs/palette-$mode.ssf"
 log="$dir/logs/palette-$mode-$(date +%Y%m%d-%H%M%S).log"
 printf '%s\n' "$ssf" > "$ssf_file"

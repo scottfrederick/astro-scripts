@@ -1395,12 +1395,15 @@ DIR is a target, its -processed folder or its HOO folder, and defaults to the
 current folder. The newest <name>_starless.fit in <target>-processed/HOO (from
 astro-hoo, then astro-linear) is used, unless a starless file is given.
 
-A HOO image composed while linear keeps Ha's and OIII's real ratio, and on
-Ha-bright targets (IC 1805, NGC 281) that's red nearly everywhere, whatever the
-stretch. This splits the starless image back into Ha (red) and OIII (green) and
-stretches each to the same background level, so OIII's faint signal gets as much
-stretch as it needs. OIII's signal (not its background) can then be brightened
-further with --oiii-boost. The stretched channels are composed with PixelMath into:
+This splits the starless image back into Ha (red) and OIII (green/blue) and
+stretches them. Ha is autostretched; by default OIII is given Ha's *same*
+transfer, so it keeps its true brightness relative to Ha. On Ha-bright targets
+(IC 1805, NGC 281) that keeps the nebula red, with teal only where OIII is
+genuinely strong. --oiii-boost then lifts OIII's signal above the background if
+you want more teal. For OIII-rich targets (planetary nebulae, the Veil, where
+OIII is a co-equal signal), --oiii-equalize instead stretches OIII to its own
+background so its faint signal gets as much stretch as Ha's. The stretched
+channels are composed with PixelMath into:
 
   hoo      R = Ha, G = B = OIII: red and teal
   dynamic  Foraxx dynamic HOO: G blends Ha and OIII by where OIII is strong,
@@ -1434,10 +1437,13 @@ Options:
       --split           only write the linear Ha and OIII channels, to stretch by hand
       --combine         compose the palettes from the hand-stretched channels
   -p, --palettes LIST   comma-separated palettes to make (default hoo,dynamic,sho)
-  -b, --bg PCT          background level both channels are stretched to, as a
-                        percentage (default 10)
+  -b, --bg PCT          background level Ha is stretched to (and OIII too, with
+                        --oiii-equalize), as a percentage (default 10)
+      --oiii-equalize   stretch OIII to its own background instead of keeping
+                        Ha's transfer, for OIII-rich targets (brings OIII up to
+                        co-equal with Ha; grays Ha-dominated ones)
       --oiii-boost N    brighten OIII's signal above the background, 0 (none) to
-                        1 (strong); default 0.3
+                        1 (strong); default 0 (0.3 with --oiii-equalize)
       --oiii-denoise [MOD]
                         Siril noise reduction on OIII before its stretch; MOD 0-1
                         is the strength blended in (default 0.6 when given
@@ -1450,7 +1456,9 @@ Options:
 
 Examples:
   astro-palette ~/Astro/IC1805
-  astro-palette --oiii-boost 0.5 --oiii-denoise ~/Astro/NGC281-processed/HOO
+  astro-palette --oiii-denoise ~/Astro/NGC281            (ratio-preserving default)
+  astro-palette --oiii-boost 0.2 --oiii-denoise ~/Astro/NGC281   (a little more teal)
+  astro-palette --oiii-equalize --oiii-denoise ~/Astro/Veil      (OIII-rich target)
   astro-palette -p sho --sho-green 0.8 --bg 12 ~/Astro/IC1805
   astro-palette --split --oiii-denoise ~/Astro/IC1805
   astro-palette --combine ~/Astro/IC1805
